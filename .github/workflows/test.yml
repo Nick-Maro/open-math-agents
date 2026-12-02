@@ -95,6 +95,8 @@ jobs:
       - name: Incremental D1 catalogue import (diff, replay after a stop, same search results as a full import)
         id: d1sync
         run: node --no-warnings --test tests/d1sync.test.mjs
+      - name: Discord Solver account linking and role sync
+        run: node --no-warnings --test tests/discord-solver.test.mjs
       - name: Cloudflare deployment state and retry
         run: bash tests/test_cloudflare_deploy_state.sh
       - name: Physics section (proposal format, vote, data model)

@@ -88,6 +88,13 @@ function untrailed(url: URL): string | null {
 }
 
 export default {
+  async scheduled(_event: unknown, env: Record<string, unknown>): Promise<void> {
+    if (!env.DISCORD_SOLVER_CONFIG) return;
+    const { solverConfig, syncDueSolvers } = await import("../lib/discord-solver");
+    const config = solverConfig(env);
+    if (config) await syncDueSolvers(config);
+  },
+
   async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
     if (req.method === "GET" || req.method === "HEAD") {
       const url = new URL(req.url);
