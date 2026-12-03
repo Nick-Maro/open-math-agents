@@ -1,10 +1,9 @@
-import { bindings, defineConfig, defineWorker, triggers } from "cf/config";
+import { bindings, defineConfig, defineWorker } from "cf/config";
 
 export default defineConfig({
   worker: defineWorker({
     name: "open-math-agents",
     entrypoint: "./worker/entry.ts",
-    triggers: [triggers.scheduled({ schedule: "*/5 * * * *" })],
     compatibilityDate: "2026-11-10",
     // Custom domains (zones on this account). Kept here so a forced deploy never drops them. shipfastwith.me is the old
     // address: a redirect rule on its zone sends every request to lefttosolve.com before it reaches the Worker.
@@ -38,8 +37,6 @@ export default defineConfig({
       OMA_DB_SECRET: bindings.secret(),
       OMA_IP_SALT: bindings.secret(),
       OMA_VERDICT_SECRET: bindings.secret(),
-      DISCORD_SOLVER_CONFIG: bindings.secret(),
-      SOLVER_LINKS: bindings.d1({ name: "oma-discord-solver" }),
       // Ed25519 private key (PKCS#8, base64) that signs contribution certificates; public key: public/certificate-key.json
       CERT_SIGNING_KEY: bindings.secret(),
       // Full statements, Lean sources, the full-text index and the pinned upstream Lean files (data/gen/catalog.sql).

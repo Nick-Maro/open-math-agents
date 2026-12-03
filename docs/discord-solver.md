@@ -9,7 +9,7 @@ Linking checks existing credits immediately. The bot waits for new members to ac
 1. In GitHub, create a dedicated OAuth app with homepage `https://lefttosolve.com/discord-solver` and callback `https://lefttosolve.com/api/discord-solver/github`. The app requests no GitHub scopes.
 2. In the Discord Developer Portal, create an application with a bot and add `https://lefttosolve.com/api/discord-solver/discord` as its OAuth2 redirect. Discord users authorize the `identify` scope only.
 3. Install the bot on Left To Solve with **Manage Roles**. Put its role immediately above **Solver** and below the staff roles. Reserve **Solver** for this integration and keep it cosmetic. Discord needs to let the bot add and remove this role.
-4. The Worker configuration binds the D1 database named `oma-discord-solver` as `SOLVER_LINKS`. Apply [the schema](../scripts/discord-solver.sql) to that database before enabling linking. Use a separate database from the public catalogue.
+4. Create a D1 database named `oma-discord-solver`, separate from the public catalogue, and apply [the schema](../scripts/discord-solver.sql) to it.
 5. Set the Worker secret `DISCORD_SOLVER_CONFIG` to a JSON object with the following fields. Generate a random secret for `stateSecret` with at least 32 bytes of entropy. Keep this object in Worker secrets.
 
 ```json
@@ -24,6 +24,19 @@ Linking checks existing credits immediately. The bot waits for new members to ac
   "stateSecret": "Random signing secret"
 }
 ```
+
+6. Only after the database and the secret exist, add the bindings and the Cron Trigger to `cloudflare.config.ts` in a separate change. Use the database ID, like the other D1 bindings, because the hourly forced deploy replaces anything that is set only in the dashboard:
+
+```ts
+import { bindings, defineConfig, defineWorker, triggers } from "cf/config";
+// in defineWorker({ ... }):
+triggers: [triggers.scheduled({ schedule: "*/5 * * * *" })],
+// in env: { ... }:
+DISCORD_SOLVER_CONFIG: bindings.secret(),
+SOLVER_LINKS: bindings.d1({ id: "<oma-discord-solver database ID>", name: "oma-discord-solver" }),
+```
+
+This change ships without those lines, so merging it cannot break the deploy. Until they are added, the code is deployed but inactive: `/discord-solver` says the connection is not available, the link on `/join` stays hidden and the scheduled handler is not called.
 
 The OAuth redirect host comes from `NEXT_PUBLIC_SITE_URL`. Use the same HTTPS origin on both provider registrations. Linking and the scheduled job stay inactive without the configuration secret. To suspend new linking and scheduled updates, remove the secret. Existing roles remain assigned until the bot or a moderator removes them.
 
