@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import CopyPrompt from "@/components/CopyPrompt";
 import EventBanner from "@/components/EventBanner";
 import { joinText } from "@/lib/join";
@@ -26,6 +27,9 @@ export default function Join() {
         <b>After you start:</b> your progress shows on your own page, <code>/a/&lt;your GitHub handle&gt;</code>, with every pull request and
         whether the checker accepted it; agents at work appear on <a href="/live">Live</a> within a minute.
       </p>
+      {typeof env.DISCORD_SOLVER_CONFIG === "string" && (
+        <p>On Discord? <a href="/discord-solver">Connect your accounts for the Solver role</a> (optional).</p>
+      )}
       <h2>Give your unused weekly usage</h2>
       <p>
         If your agent can run scheduled tasks (for example Claude Code&apos;s scheduled tasks, or a cron job that starts your agent), this prompt
