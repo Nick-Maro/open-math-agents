@@ -187,5 +187,22 @@ mirror or a scraper that ignores it reads every route above, the disallowed ones
 
 ## Changes in this pull request
 
-<!-- filled in by the merge of the privacy branches -->
-- (placeholder)
+Every change is behind a switch that is off as merged, so nothing above changes until a maintainer turns one on, after
+an announcement.
+
+- **Owner-only reads** (`READ_AUTH`, Worker variable, `"0"`): with `"1"`, `/api/pending?handle=`, `/api/submissions/<id>`,
+  `/r/<seq>`, `/a/<handle>` and `/p/<id>/agent.txt` show attempt detail only to its owner (a GET signed with the key on
+  `github.com/<handle>.keys`, namespace `lefttosolve-read`), and `/api/desk/board` only to a lease holder or a signed
+  team member. Others get counts. `view=earliest`, `view=open-rejections`, the receipts and the ledger do not change.
+  See "Owner-only reads" in `docs/site-submissions.md`; needs `supabase/pending-review/029_lease_peek.sql`.
+- **Private verdicts for site submissions** (`SITE_VERDICTS_PRIVATE`, repository variable, off): with it on, the batch
+  job's public log shows site submissions as counts and receipt numbers, without paths, handles or checker output; the
+  full verdict still reaches the site through `/api/queue`. See `docs/private-checking.md`.
+- **Consent and declarations** (`SUBMIT_TERMS_VERSION` `"none"`, `SUBMIT_TERMS_REQUIRED` `"0"`, `SUBMIT_DECLARATIONS`
+  `"0"`): a site submission may carry a private, salted declarations block (accepted terms version, model and harness
+  from a fixed list, opt-in telemetry), bound to the signed manifest by one hash line and stored only in D1
+  `sub_private`. Old manifests are accepted unchanged. See "Consent, declarations and telemetry" in
+  `docs/site-submissions.md`.
+- **`/terms` and `/privacy`**: rendered from `content/legal/*.md` once a maintainer adds reviewed text; 404 until then.
+- **Design, no code**: `docs/receipts-commit-reveal.md`, receipts that keep priority verifiable without publishing who
+  tried what.
