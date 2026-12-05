@@ -1912,3 +1912,232 @@ test("the queue: a submission over the share kept only by its claims' lapses is 
   assert.equal(late.filter((f) => al.has(f.seq)).length, 40, "an overdue starved submission is tried again");
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'landed' AND seq IN (${[...al].join(",")})`).get().n, 40);
 });
+
+// --- consent and declarations (private): the optional block beside the manifest, bound by its SHA-256 ---------------
+import {
+  DECLARATIONS_HEADER, DECLARATIONS_MAX, MODELS, HARNESSES, normalizeDeclared, parseDeclarations, readDeclarations, termsPolicy,
+  termsRefusal, declarationsAbout, PROTOCOL,
+} from "../lib/submitcore.ts";
+const SALT = "0123456789abcdef0123456789abcdef";
+const block = (lines, salt = SALT) => [DECLARATIONS_HEADER, `salt ${salt}`, ...lines].join("\n") + "\n";
+/** A signed submission whose manifest names a declarations block (the line right after the consent), as tools/oma.sh
+ * sends it; `raw` replaces the block sent, `digest` the hash signed. */
+async function declaredBody(handle, files, lines, { key = ED.key, raw, digest, salt, ...opts } = {}) {
+  const b = block(lines, salt ?? (await sha256hex(String(Math.random()))).slice(0, 32));
+  const m = (await manifest(handle, files, opts)).replace(/^(consent .*)$/m, `$1\ndeclarations ${digest ?? await sha256hex(b)}`);
+  return { manifest: m, signature: sign(key, m), files, declarations: raw ?? b };
+}
+
+test("declarations: a manifest without the line parses exactly as before; the line goes once, after the consent, before the files", async () => {
+  const old = await manifest("alice", { "proofs/a.lean": "x", "statements/a.lean": "y" });
+  const p = parseManifest(old);
+  assert.deepEqual(Object.keys(p), ["handle", "agent", "model", "time", "nonce", "files"], "a v1 manifest's parse gained a key");
+  const h = "a".repeat(64);
+  const withLine = old.replace(/^(consent .*)$/m, `$1\ndeclarations ${h}`);
+  assert.equal(parseManifest(withLine).declarations, h);
+  assert.deepEqual(parseManifest(withLine).files, p.files);
+  const lines = withLine.trimEnd().split("\n");
+  // anywhere else, twice, or not 64 lowercase hex digits: not the format
+  assert.throws(() => parseManifest([...lines.slice(0, 7), lines[8], lines[7], lines[9]].join("\n") + "\n"), /bad_manifest/);
+  assert.throws(() => parseManifest(old.trimEnd() + `\ndeclarations ${h}\n`), /bad_manifest/);
+  assert.throws(() => parseManifest(withLine.replace(/^(declarations .*)$/m, "$1\n$1")), /bad_manifest/);
+  assert.throws(() => parseManifest(old.replace(/^(consent .*)$/m, `$1\ndeclarations ${"A".repeat(64)}`)), /bad_manifest/);
+  assert.throws(() => parseManifest(old.replace(/^(consent .*)$/m, "$1\ndeclarations ")), /bad_manifest/);
+  // the protocol GET /api/submit serves lists the optional line in its place
+  const at = PROTOCOL.manifest.findIndex((l) => l.startsWith("declarations "));
+  assert.ok(at > 0 && PROTOCOL.manifest[at - 1].startsWith("consent ") && PROTOCOL.manifest[at + 1].startsWith("file "));
+});
+
+test("declarations: a model or harness maps to its list's id in any spelling; anything else is other:<text>, never refused", () => {
+  const model = (v) => normalizeDeclared("model", v), harness = (v) => normalizeDeclared("harness", v);
+  for (const v of ["claude-opus-5-5", "Claude Opus 5.5", "claude-opus-5-5[1m]", "anthropic/claude-opus-5.5", "opus 5.5", "claude-5-5-opus"]) assert.equal(model(v), "claude-opus-5-5", v);
+  assert.equal(model("us.anthropic.claude-opus-4-5-20251101-v1:0"), "claude-opus-4-5");
+  assert.equal(model("Claude Sonnet 4.5 (thinking)"), "claude-sonnet-4-5");
+  for (const v of ["GPT-5.5", "gpt5.5", "gpt-5.5 xhigh", "openai/gpt-5.5"]) assert.equal(model(v), "gpt-5.5", v);
+  assert.equal(model("GPT 6.2 Sol"), "gpt-6.2-sol");
+  assert.equal(model("gemini 4 neon"), "gemini-4-neon");
+  assert.equal(model("Gemini-2.5-Pro-preview-06-05"), "gemini-2.5-pro");
+  assert.equal(model("openai/o3"), "o3");
+  // off the list: kept, as other:<text> (lowercase, safe characters, bounded); nothing declared: null
+  assert.equal(model("GPT-6 Astra Lean dispro"), "other:gpt-6-astra-lean-dispro");
+  assert.equal(model("gpt-5.2 pro"), "other:gpt-5.2-pro");
+  assert.equal(model("other:My Model! <script>"), "other:my-model-script");
+  assert.equal(model("x".repeat(500)), "other:" + "x".repeat(64));
+  assert.equal(model("a\u00e9\u2200b\tc"), "other:abc");   // (printable ASCII only)
+  for (const v of ["", "unknown", "Not stated", "n/a", "none", "-", "other:", "other:!!!"]) assert.equal(model(v), null, v);
+  for (const v of ["claude-code", "Claude Code", "claude"]) assert.equal(harness(v), "claude-code", v);
+  for (const v of ["codex", "Codex CLI", "codex-cli"]) assert.equal(harness(v), "codex-cli", v);
+  assert.equal(harness("Gemini CLI"), "gemini-cli");
+  assert.equal(harness("copilot"), "github-copilot");
+  assert.equal(harness("my bash loop"), "other:my-bash-loop");
+  // every id of the lists maps to itself, and the lists' ids are safe as stored
+  for (const id of MODELS) assert.equal(model(id), id);
+  for (const id of HARNESSES) assert.equal(harness(id), id);
+  for (const id of [...MODELS, ...HARNESSES]) assert.match(id, /^[a-z0-9][a-z0-9._-]*$/);
+});
+
+test("declarations: the block's values (terms, model, harness, telemetry for the manifest's files only, bounded); unknown lines ignored", () => {
+  const paths = ["proofs/a.lean", "proofs/b.lean"];
+  const d = parseDeclarations(block([
+    "terms 2026-12-01", "model Claude Opus 5.5", "harness codex", "telemetry proofs/a.lean 3600 4 120000",
+    "telemetry proofs/b.lean - 2 -", "telemetry proofs/zzz.lean 1 1 1", "telemetry proofs/a.lean 1 1 1", "colour blue", "model gpt-5.5",
+  ]), paths);
+  assert.deepEqual(d, {
+    terms: "2026-12-01", model: "claude-opus-5-5", harness: "codex-cli",
+    telemetry: [{ path: "proofs/a.lean", seconds: 3600, checks: 4, tokens: 120000 }, { path: "proofs/b.lean", seconds: null, checks: 2, tokens: null }],
+  });
+  // bad values are dropped, not refused: a terms version with a space, numbers out of range or not numbers
+  const bad = parseDeclarations(block(["terms not a version", "telemetry proofs/a.lean 999999999999 -3 x", "telemetry proofs/b.lean 1 2"]), paths);
+  assert.deepEqual(bad, { terms: null, model: null, harness: null, telemetry: [] });
+  assert.deepEqual(parseDeclarations(block([]), paths), { terms: null, model: null, harness: null, telemetry: [] });
+  // not a declarations block: refused
+  assert.throws(() => parseDeclarations(block([]).replace(DECLARATIONS_HEADER, "lefttosolve declarations v2"), paths), /bad_declarations/);
+  assert.throws(() => parseDeclarations(`${DECLARATIONS_HEADER}\nmodel x\n`, paths), /bad_declarations/);
+  assert.throws(() => parseDeclarations(block([]).replace(SALT, "short"), paths), /bad_declarations/);
+  assert.throws(() => parseDeclarations(block([]).trimEnd(), paths), /bad_declarations/);
+  assert.throws(() => parseDeclarations(block(["x " + "y".repeat(DECLARATIONS_MAX)]), paths), /declarations_too_large/);
+});
+
+test("declarations: stored with the submission, never echoed; an old client's manifest is received exactly as before", async () => {
+  const s = new MemStore();
+  // an old client: no line, no block; the same answer as ever, nothing declared
+  const old = await acceptSubmission(s, lookup, await body("alice", { "proofs/o.lean": "o" }));
+  assert.deepEqual(Object.keys(old).sort(), ["mode", "ok", "receipts", "rejected", "status", "submission"]);
+  assert.equal(s.subs[0].declared, undefined);
+  const oldBytes = s.reserved.get(old.submission).bytes;
+  // a new one: the block is read, bound to the signed manifest by its hash, and kept with the submission
+  const files = { "proofs/n.lean": "n" };
+  const b = await declaredBody("alice", files, ["terms 2026-12-01", "model opus 5.5", "harness Claude Code", "telemetry proofs/n.lean 600 3 -"]);
+  const r = await acceptSubmission(s, lookup, b);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.declared, true);
+  assert.equal(JSON.stringify(r).includes("opus"), false, "the answer echoes a declared value");
+  const kept = s.subs[1].declared;
+  assert.deepEqual({ ...kept, block: undefined }, {
+    terms: "2026-12-01", model: "claude-opus-5-5", harness: "claude-code", telemetry: [{ path: "proofs/n.lean", seconds: 600, checks: 3, tokens: null }],
+    digest: await sha256hex(b.declarations), block: undefined,
+  });
+  assert.equal(kept.block, b.declarations);
+  // what is public about it: the receipt line is the same canonical line as ever (no declared value, no salt, no hash)
+  const line = receiptLine(s.receipts.at(-1));
+  assert.match(line, /^r1 \d+ \S+ alice proofs\/n\.lean [0-9a-f]{40} [0-9a-f]{64} [0-9a-f]{24} [0-9a-f]{64} [0-9a-f]{64}$/);
+  assert.equal(await verifyChain(s.receipts), true);
+  // the manifest (published) names the block's hash only: the salt keeps the hash from telling what was declared
+  assert.equal(b.manifest.includes("opus") || b.manifest.includes("2026-12-01") || b.manifest.includes("salt"), false);
+  assert.notEqual(await sha256hex(block(["model opus 5.5"], "1".repeat(32))), await sha256hex(block(["model opus 5.5"], "2".repeat(32))));
+  // the reservation counts the block too
+  assert.ok(s.reserved.get(r.submission).bytes >= oldBytes + 2 * enc.encode(b.declarations).length - 200, "the block's bytes are not reserved");
+  // refused, with nothing stored and no nonce spent: a block that is not the one signed, a line with no block, not a block
+  const n0 = [s.subs.length, s.nonces.size, s.receipts.length];
+  const swapped = await declaredBody("alice", { "proofs/m.lean": "m" }, ["model gpt-5.5"]);
+  const out1 = await acceptSubmission(s, lookup, { ...swapped, declarations: swapped.declarations.replace("gpt-5.5", "gpt-6") });
+  assert.deepEqual([out1.status, out1.error], [400, "declarations_mismatch"]);
+  const out2 = await acceptSubmission(s, lookup, { ...swapped, declarations: undefined });
+  assert.deepEqual([out2.status, out2.error], [400, "declarations_missing"]);
+  const notBlock = "hello\n";
+  const out3 = await acceptSubmission(s, lookup, await declaredBody("alice", { "proofs/m.lean": "m" }, [], { raw: notBlock, digest: await sha256hex(notBlock) }));
+  assert.deepEqual([out3.status, out3.error], [400, "bad_declarations"]);
+  assert.deepEqual([s.subs.length, s.nonces.size, s.receipts.length], n0);
+  // the same request, sent right: received (the refusals spent nothing)
+  assert.equal((await acceptSubmission(s, lookup, swapped)).ok, true);
+  // a block a v1 manifest does not name is not signed: not read, not stored, and the files are received as before
+  const unsigned = await acceptSubmission(s, lookup, { ...(await body("alice", { "proofs/u.lean": "u" })), declarations: block(["model gpt-5.5"]) });
+  assert.equal(unsigned.ok, true);
+  assert.equal(unsigned.declared, undefined);
+  assert.equal(s.subs.at(-1).declared, undefined);
+});
+
+test("terms: in force only with a well-formed SUBMIT_TERMS_VERSION, required only with SUBMIT_TERMS_REQUIRED=1; the refusal names the version and /terms", async () => {
+  for (const v of [undefined, "", " ", "none", "not a version", "x".repeat(40)]) assert.equal(termsPolicy(v, "1"), null, String(v));
+  assert.deepEqual(termsPolicy("2026-12-01", "1", "https://lefttosolve.com/terms"), { version: "2026-12-01", required: true, url: "https://lefttosolve.com/terms" });
+  assert.equal(termsPolicy("2026-12-01", "0").required, false);
+  assert.equal(termsPolicy("2026-12-01", undefined).required, false);
+  assert.deepEqual(termsPolicy(3, 1), { version: "3", required: true, url: "/terms" });   // (a Worker variable may come as a number)
+  const t = termsPolicy("2026-12-01", "1", "https://lefttosolve.com/terms");
+  assert.equal(termsRefusal(null, null), null);
+  assert.equal(termsRefusal(null, { ...t, required: false }), null);
+  const s = new MemStore();
+  let looked = 0;
+  const spy = async (h) => { looked++; return lookup(h); };
+  // required: an old client's manifest, or a block without the version in force, is refused before anything costs
+  const old = await acceptSubmission(s, spy, await body("alice", { "proofs/t1.lean": "t1" }), new Date(), { terms: t });
+  assert.deepEqual([old.status, old.error], [403, "terms_required"]);
+  assert.match(old.hint, /version 2026-12-01/);
+  assert.match(old.hint, /https:\/\/lefttosolve\.com\/terms/);
+  assert.match(old.hint, /OMA_TERMS=2026-12-01/);
+  const stale = await acceptSubmission(s, spy, await declaredBody("alice", { "proofs/t1.lean": "t1" }, ["terms 2026-01-01"]), new Date(), { terms: t });
+  assert.deepEqual([stale.status, stale.error], [403, "terms_required"]);
+  assert.match(stale.hint, /you accepted version 2026-01-01/);
+  const none = await acceptSubmission(s, spy, await declaredBody("alice", { "proofs/t1.lean": "t1" }, ["model gpt-5.5"]), new Date(), { terms: t });
+  assert.equal(none.error, "terms_required");
+  assert.deepEqual([looked, s.subs.length, s.nonces.size, s.reserved.size], [0, 0, 0, 0], "a refusal for the terms looked up a key or stored something");
+  // the version in force: received, the acceptance stored with the submission
+  const ok = await acceptSubmission(s, spy, await declaredBody("alice", { "proofs/t1.lean": "t1" }, ["terms 2026-12-01"]), new Date(), { terms: t });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(s.subs[0].declared.terms, "2026-12-01");
+  // not required: anything goes, as before; an accepted version, current or not, is stored as declared
+  const free = { ...t, required: false };
+  assert.equal((await acceptSubmission(s, lookup, await body("alice", { "proofs/t2.lean": "t2" }), new Date(), { terms: free })).ok, true);
+  assert.equal((await acceptSubmission(s, lookup, await declaredBody("alice", { "proofs/t3.lean": "t3" }, ["terms 2026-01-01"]), new Date(), { terms: free })).ok, true);
+  assert.equal(s.subs.at(-1).declared.terms, "2026-01-01");
+  assert.equal((await acceptSubmission(s, lookup, await body("alice", { "proofs/t4.lean": "t4" }), new Date(), { terms: null })).ok, true);
+});
+
+test("declarations, GET /api/submit: the format, whether the site takes the block, the lists and the terms in force", () => {
+  const off = declarationsAbout(false, null);
+  assert.equal(off.declarations.enabled, false);
+  assert.equal(off.declarations.version, 1);
+  assert.equal(off.terms, null);
+  assert.deepEqual(off.declarations.models, MODELS);
+  assert.deepEqual(off.declarations.harnesses, HARNESSES);
+  assert.equal(off.declarations.block[0], DECLARATIONS_HEADER);
+  const on = declarationsAbout(true, termsPolicy("2026-12-01", "1", "https://lefttosolve.com/terms"));
+  assert.equal(on.declarations.enabled, true);
+  assert.deepEqual({ ...on.terms, accept: undefined }, { version: "2026-12-01", required: true, read: "https://lefttosolve.com/terms", accept: undefined });
+  assert.match(on.terms.accept, /OMA_TERMS=2026-12-01/);
+});
+
+test("declarations, D1 store: kept in sub_private with the submission or not at all; no public read shows them", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const old = await acceptSubmission(s, lookup, await body("alice", { "proofs/v1.lean": "v1" }), new Date(), { live: true });
+  assert.equal(old.ok, true);
+  assert.equal(await s.declared(old.submission), null, "a v1 manifest got a private row");
+  const salt = "fedcba9876543210fedcba9876543210";
+  const b = await declaredBody("alice", { "proofs/v2.lean": "v2", "statements/v2.lean": "s2" },
+    ["terms terms-v7", "model GPT 6.2 Sol", "harness Codex", "telemetry proofs/v2.lean 4242 7 99000"], { salt });
+  const r = await acceptSubmission(s, lookup, b, new Date(), { live: true });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(await s.declared(r.submission), {
+    terms: "terms-v7", model: "gpt-6.2-sol", harness: "codex-cli", telemetry: [{ path: "proofs/v2.lean", seconds: 4242, checks: 7, tokens: 99000 }],
+    digest: await sha256hex(b.declarations),
+  });
+  assert.equal(db.prepare("SELECT block FROM sub_private WHERE id = ?").get(r.submission).block, b.declarations);
+  // the public reads: the submission view, the receipts, and what the batch job claims; none carries a declared value
+  // (numbers are not searched for: a hash or the signature's base64 may hold the same digits)
+  const secrets = [salt, "terms-v7", "gpt-6.2-sol", "GPT 6.2 Sol", "codex", "telemetry", "harness", '"seconds"', '"tokens"'];
+  const view = await s.submission(r.submission);
+  const pub = JSON.stringify([view, await s.receiptsAfter(0, 100), await s.claim(10, 8e6, "c-decl", 600, new Date(), FAR)]);
+  for (const x of secrets) assert.equal(pub.includes(x), false, `a public read shows ${x}`);
+  // ...and the signed manifest it publishes still checks against the sender's key, its declarations line a bare hash
+  assert.match(view.manifest, new RegExp(`^declarations ${await sha256hex(b.declarations)}$`, "m"));
+  const signed = join(dir, "declared.manifest");
+  writeFileSync(signed, view.manifest); writeFileSync(signed + ".sig", view.signature);
+  writeFileSync(join(dir, "allowed-decl"), `alice ${keysOf.alice.split("\n")[0]}\n`);
+  execFileSync("ssh-keygen", ["-Y", "verify", "-f", join(dir, "allowed-decl"), "-I", "alice", "-n", NAMESPACE, "-s", signed + ".sig"], { input: readFileSync(signed) });
+  assert.equal(await verifyChain(await s.receiptsAfter(0, 100)), true);
+  // a refused commit (the chain moved) writes no private row either
+  const h = await s.head();
+  const sub = { id: "d".repeat(24), handle: "alice", receivedAt: new Date().toISOString(), agent: "", model: "", manifest: "", signature: "", keyType: "ssh-ed25519",
+    files: 1, accepted: 1, state: "shadow", rejected: [], declared: { terms: null, model: "o3", harness: null, telemetry: [], digest: "e".repeat(64), block: "b" } };
+  const hold = { key: sub.id, token: "t".repeat(32) };
+  assert.equal(await s.reserve("alice", hold, 10, new Date(), reserveLimits()), "ok");
+  db.prepare("INSERT INTO sub_receipts VALUES (?, 'x', 'z', 'proofs/z.lean', ?, ?, 'zz', 'd', ?, ?)").run(h.seq + 1, "0".repeat(40), "1".repeat(64), h.hash, "2".repeat(64));
+  assert.equal(await s.commit(sub, "8".repeat(32), [{ seq: h.seq + 1, receivedAt: sub.receivedAt, handle: "alice", path: "proofs/w.lean", gitBlob: "0".repeat(40), sha256: "3".repeat(64), submission: sub.id, sigDigest: "d", prevHash: h.hash, entryHash: "4".repeat(64) }],
+    { sinceHour: "2000-01-01T00:00:00Z", sinceDay: "2000-01-01T00:00:00Z", perHour: 60, perDay: 5000 }, [], hold), "conflict");
+  assert.equal(await s.declared(sub.id), null, "a refused commit stored its declarations");
+  // an existing database (made before the table) gets it at the next start
+  db.exec("DROP TABLE sub_private");
+  assert.equal((await acceptSubmission(new D1SubmitStore(d1(db)), lookup, await declaredBody("alice", { "proofs/v3.lean": "v3" }, ["model o3"]))).ok, true);
+  assert.equal(db.prepare("SELECT model FROM sub_private").get().model, "o3");
+});
