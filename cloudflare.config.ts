@@ -43,6 +43,11 @@ export default defineConfig({
       CATALOG: bindings.d1({ id: "740a3c15-d8dd-460c-bcdd-938e38df77b7", name: "oma-catalog" }),
       // Global copy of the desk's shared reads (lib/db.ts): Supabase answers each about once per TTL worldwide.
       DESK_KV: bindings.kv({ id: "90a53a15263c48389984466206d94e6c" }),
+      // Owner-only reads of attempt data (lib/readauth.ts; docs/site-submissions.md "Owner-only reads"): "1" keeps a
+      // contributor's submission details, a site submission's files and verdicts and a problem's board to their owner or
+      // team (signed reads, leases); anything else, as here, leaves every read as it was. Apply
+      // supabase/pending-review/029_lease_peek.sql before setting "1". Declared here: the deploy replaces dashboard values.
+      READ_AUTH: bindings.text("0"),
       // Submissions through the site (lib/submitenv.ts): the oma-submissions database (created 1 Dec). Without the binding
       // /api/submit answers 503 and clients send [batch]
       // pull requests as before. The tables are created on first use.
