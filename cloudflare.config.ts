@@ -50,6 +50,12 @@ export default defineConfig({
       // The size of that database past which /api/submit receives nothing (507 site_full; D1 holds 10 GB): declared
       // here because the deploy (hourly, --force) replaces variables set in the dashboard. lib/submitenv.ts
       SUBMIT_DB_MAX_BYTES: bindings.text("7000000000"),
+      // Consent and declarations in site submissions (lib/consentenv.ts, docs/site-submissions.md), all off: the terms
+      // version in force ("none": no terms yet), "1" to refuse a submission that does not accept it, and "1" to tell
+      // clients to send the private declarations block. Declared here so the hourly deploy keeps them.
+      SUBMIT_TERMS_VERSION: bindings.text("none"),
+      SUBMIT_TERMS_REQUIRED: bindings.text("0"),
+      SUBMIT_DECLARATIONS: bindings.text("0"),
     },
   }),
 });

@@ -1,15 +1,18 @@
 import { guarded, json } from "@/lib/desk";
-import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX } from "@/lib/submitcore";
+import { acceptSubmission, PROTOCOL, readLimited, checkpointState, restoreGate, SUBMIT_BODY_MAX, declarationsAbout } from "@/lib/submitcore";
 import { githubKeys, submitDbMaxBytes, submitLive, submitRestoreGuard, submitSeqMark, submitSiteBytesPerDay, submitStore } from "@/lib/submitenv";
+import { submitDeclarationsEnabled, submitTerms } from "@/lib/consentenv";
 
 /**
  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
  * live (lib/submitenv.ts submitLive) the receipted files are also queued for the batch job, which lands and credits them.
  * Per-IP limits are Cloudflare's (a rate limiting rule: docs/site-submissions.md); the per-handle ones are the door's.
+ * GET also says whether the private declarations block is taken (declarations.enabled) and which terms are in force
+ * (lib/consentenv.ts): a client sends the block only where enabled is true, since an older site refuses its line.
  */
 export async function GET() {
   const live = await submitLive(), store = submitStore();
-  return json({ ...PROTOCOL, limits: { ...PROTOCOL.limits, siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes() }, enabled: Boolean(store), mode: live ? "live" : "shadow", ...(store ? { receipts: await receiptsState(store) } : {}) });
+  return json({ ...PROTOCOL, limits: { ...PROTOCOL.limits, siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes() }, enabled: Boolean(store), mode: live ? "live" : "shadow", ...declarationsAbout(submitDeclarationsEnabled(), submitTerms()), ...(store ? { receipts: await receiptsState(store) } : {}) });
 }
 /**
  * Whether receipts are issued now, and the restore guard as this deployment reads it (KV, docs/site-submissions.md):
@@ -46,6 +49,7 @@ async function post(req: Request) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
   const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), {
     live: await submitLive(), guard: await submitRestoreGuard(), siteBytesPerDay: submitSiteBytesPerDay(), dbMaxBytes: submitDbMaxBytes(), seqMark: submitSeqMark,
+    terms: submitTerms(),
   });
   const { status, ...rest } = out;
   return json(rest, status);
