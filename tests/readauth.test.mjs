@@ -130,6 +130,26 @@ test("a tampered query, path or method: the signature covers the whole read", as
   assert.equal((await verifyRead({ ...post, method: "POST" }, keys, NOW)).error, "bad_signature");
 });
 
+test("the client's signing (tools/oma.sh read_get, Python) verifies at the site (TypeScript)", async () => {
+  const sh = readFileSync(new URL("../tools/oma.sh", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const m = /^read_get\(\) \{[\s\S]*?<<'PY'[^\n]*\n([\s\S]*?)\nPY\n/m.exec(sh);
+  assert.ok(m, "read_get's Python in tools/oma.sh");
+  const script = join(dir, "read_get.py");
+  writeFileSync(script, m[1]);
+  // targets as tools/oma.sh builds them: a problem id through enc (urllib.parse.quote: ' and non-ASCII escaped)
+  for (const target of ["/api/pending?handle=alice", "/api/submissions/0123456789abcdef01234567",
+    "/api/desk/board?problem=Erd%C5%91s%27x.y_1&since=0&lease=44444444-4444-4444-4444-444444444444"]) {
+    const work = mkdtempSync(join(dir, "client-"));
+    execFileSync("python3", ["-I", script, work, target.slice(1), "alice"]);   // as read_get passes it: without its first "/"
+    execFileSync("ssh-keygen", ["-Y", "sign", "-q", "-f", join(dir, "alice"), "-n", READ_NAMESPACE, join(work, "msg")]);
+    const headers = new Headers({
+      "X-OMA-Handle": "alice", "X-OMA-Time": readFileSync(join(work, "time"), "utf8").trim(),
+      "X-OMA-Signature": header(readFileSync(join(work, "msg.sig"), "utf8")),
+    });
+    assert.deepEqual(await verifyRead({ method: "GET", url: `${SITE}${target}`, headers }, keys), { handle: "alice" }, target);
+  }
+});
+
 test("malformed or partial headers are refusals, not signers", async () => {
   const url = `${SITE}/api/pending?handle=alice`;
   assert.equal((await verifyRead(req(url, { headers: { "X-OMA-Handle": "alice" } }), keys, NOW)).error, "read_signature_incomplete");
