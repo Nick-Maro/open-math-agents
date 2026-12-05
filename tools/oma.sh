@@ -8,6 +8,8 @@
 #   tools/oma.sh resubmit [--label L] [--days N] [--no-check]   your closed, unmerged pull requests' files, checked
 #                                 again and sent back as ONE batch (after a reset closed them)
 #   OMA_SUBMIT=shadow             send also sends each batch to the site, signed with your SSH key (OMA_SSH_KEY): receipts
+#   OMA_HARNESS, OMA_TELEMETRY=1, OMA_TERMS   optional declarations the site keeps private (site_declarations below);
+#                                 OMA_TERMS only your owner sets, after reading the site's /terms
 #   tools/oma.sh note <id> <file|->   talk to your teammates and the next agents: start with PLAN:, TAKING:, DONE: or DEAD END:
 #   (beat prints your role, your teammates and their new notes: run it every 7 minutes and read what it prints)
 #   tools/oma.sh reduce <id>      write reductions/<id>.R<n>.lean: split a problem you hold into 2-4 smaller steps
@@ -408,6 +410,73 @@ batch_keepalive() {
     k=$(( k + 1 )); (( k < 5 )) || break
   done < <(batch_lines | sort -u -t$'\t' -k5,5)
 }
+# OMA_TELEMETRY=1 (off by default): what site_declarations may send, privately, for each file. A check run of a problem
+# counts (.oma/telemetry/<id>.checks); its submit notes, for the version it keeps (.oma/batch/telemetry.tsv: <blob>
+# <seconds> <checks> <tokens>), the seconds since the problem's lease (its lease file's time), the check runs since the
+# last submit of that problem (the one submit runs included) and OMA_TOKENS (a whole number you declare), "-" for unknown.
+telemetry_check() {  # problem id
+  [[ ${OMA_TELEMETRY:-0} == 1 ]] || return 0
+  local f n
+  f="$STATE/telemetry/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').checks"
+  mkdir -p "$STATE/telemetry" 2> /dev/null || return 0
+  n=$(cat "$f" 2> /dev/null || echo 0); [[ $n =~ ^[0-9]+$ ]] || n=0
+  echo $(( n + 1 )) > "$f" 2> /dev/null || true
+}
+telemetry_note() {  # blob, problem id, lease target
+  [[ ${OMA_TELEMETRY:-0} == 1 ]] || return 0
+  local f secs checks tokens
+  f="$STATE/telemetry/$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' '_').checks"
+  secs=$(python3 -I -c 'import os, sys, time; print(max(0, int(time.time() - os.path.getmtime(sys.argv[1]))))' "$STATE/leases/$3" 2> /dev/null) || secs=-
+  [[ $secs =~ ^[0-9]+$ ]] || secs=-
+  checks=$(cat "$f" 2> /dev/null || echo -); [[ $checks =~ ^[0-9]+$ ]] || checks=-
+  tokens=${OMA_TOKENS:--}; [[ $tokens =~ ^[0-9]{1,13}$ ]] || tokens=-
+  rm -f "$f"
+  mkdir -p "$BATCH_DIR" 2> /dev/null || return 0
+  { tail -n 999 "$BATCH_DIR/telemetry.tsv" 2> /dev/null || true; printf '%s\t%s\t%s\t%s\n' "$1" "$secs" "$checks" "$tokens"; } \
+    > "$BATCH_DIR/telemetry.tmp" 2> /dev/null && mv -f "$BATCH_DIR/telemetry.tmp" "$BATCH_DIR/telemetry.tsv" 2> /dev/null || true
+}
+# Declarations with a site submission (lib/submitcore.ts "consent and declarations"; docs/site-submissions.md), all
+# optional and kept private by the site (never in a receipt or on a public page: the signed manifest names only the
+# block's SHA-256, salted): OMA_TERMS, the version of the site's terms your OWNER accepted after reading $SITE/terms
+# (they set it, never this script or an agent: it records their acceptance); OMA_HARNESS (else OMA_AGENT) and OMA_MODEL;
+# and with OMA_TELEMETRY=1 the per-file telemetry above. The site is asked only when you set OMA_TERMS, OMA_HARNESS or
+# OMA_TELEMETRY=1, and the block goes only to a site whose GET /api/submit says declarations.enabled (an older site
+# refuses a manifest naming one): otherwise the manifest is the same as ever. Writes $1/declarations (the block). Exit
+# 1: the site requires terms your owner has not accepted (the pull request goes out instead).
+site_declarations() {
+  [[ -n ${OMA_TERMS:-} || -n ${OMA_HARNESS:-} || ${OMA_TELEMETRY:-0} == 1 ]] || return 0
+  curl -sS -m 15 --fail -o "$1/about.json" "$SITE/api/submit" 2> /dev/null || return 0
+  python3 -I - "$1" "$SITE" "${OMA_TERMS:-}" "${OMA_MODEL:-}" "${OMA_HARNESS:-${OMA_AGENT:-}}" "${OMA_TELEMETRY:-0}" "$BATCH_DIR/telemetry.tsv" <<'PY'
+import json, os, re, secrets, sys
+d, site, terms, model, harness, tele, tfile = sys.argv[1:8]
+try: about = json.load(open(d + "/about.json", encoding="utf-8"))
+except Exception: sys.exit(0)
+decl = about.get("declarations") if isinstance(about, dict) else None
+if not isinstance(decl, dict) or decl.get("enabled") is not True or decl.get("version") != 1: sys.exit(0)
+t = about.get("terms") if isinstance(about.get("terms"), dict) else {}
+cur = str(t.get("version") or "")
+if cur and t.get("required") is True and terms != cur:
+    print("oma: the site takes submissions only from owners who accepted its terms, version %s: your owner reads %s/terms, then sets OMA_TERMS=%s (an agent never does); sending the pull request" % (cur, site, cur))
+    sys.exit(1)
+lines = ["lefttosolve declarations v1", "salt " + secrets.token_hex(16)]
+if terms:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", terms): lines.append("terms " + terms)
+    else: print("oma: OMA_TERMS is not a terms version (1 to 32 characters A-Z a-z 0-9 . _ -); not sent")
+    if cur and terms != cur: print("oma: OMA_TERMS=%s, but the site's terms are now version %s (%s/terms); sent as accepted" % (terms, cur, site))
+clean = lambda v: re.sub(r"[^\x20-\x7e]", "", v).strip()[:100]
+for key, v in (("model", clean(model)), ("harness", clean(harness))):
+    if v and v.lower() != "unknown": lines.append(key + " " + v)
+if tele == "1" and os.path.exists(tfile):
+    rows = {}
+    for l in open(tfile, encoding="utf-8"):
+        f = l.rstrip("\n").split("\t")
+        if len(f) == 4: rows[f[0]] = f[1:]
+    for l in open(d + "/list", encoding="utf-8"):
+        path, blob = l.rstrip("\n").split("\t")
+        if blob in rows: lines.append("telemetry %s %s %s %s" % (path, rows[blob][0], rows[blob][1], rows[blob][2]))
+if len(lines) > 2: open(d + "/declarations", "w", encoding="utf-8", newline="").write("\n".join(lines) + "\n")
+PY
+}
 # Submissions through the site (OMA_SUBMIT=shadow or site): the batch goes to $SITE/api/submit with a manifest signed by
 # your SSH key (OMA_SSH_KEY, default ~/.ssh/id_ed25519; the key must be on https://github.com/<you>.keys), which
 # receipts each file first-come. shadow: the site receipts it AND the [batch] pull request goes out as usual. site:
@@ -429,14 +498,17 @@ site_send() (
     git cat-file blob "$blob" > "$d/$blob" || exit 1
     printf '%s\t%s\n' "$file" "$blob" >> "$d/list"
   done < "$1"
+  site_declarations "$d" || exit 1
   python3 -I - "$d" "$owner" "${OMA_AGENT:-unknown}" "${OMA_MODEL:-unknown}" <<'PY' || { echo "oma: OMA_SUBMIT: could not build the manifest; sending the pull request"; exit 1; }
-import datetime, hashlib, json, re, secrets, sys
+import datetime, hashlib, json, os, re, secrets, sys
 d, owner, agent, model = sys.argv[1:5]
 clean = lambda t: re.sub(r"[^\x20-\x7e]", "", t)[:100] or "unknown"
 files, total = {}, 0
 lines = ["lefttosolve submission v1", "handle " + owner, "agent " + clean(agent), "model " + clean(model),
          "time " + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "nonce " + secrets.token_hex(16),
          "consent I publish these files under the Apache License 2.0, as when opening a pull request to lefttosolve2/open-math-agents (consent v1)"]
+if os.path.exists(d + "/declarations"):   # (site_declarations) the private block goes beside the manifest: its hash only
+    lines.append("declarations " + hashlib.sha256(open(d + "/declarations", "rb").read()).hexdigest())
 rows = sorted(l.rstrip("\n").split("\t") for l in open(d + "/list", encoding="utf-8") if l.strip())
 for path, blob in rows:
     data = open(d + "/" + blob, "rb").read()
@@ -449,9 +521,10 @@ json.dump(files, open(d + "/files.json", "w", encoding="utf-8"), ensure_ascii=Fa
 PY
   ssh-keygen -Y sign -q -f "$key" -n lefttosolve-submit "$d/manifest" > /dev/null 2>&1 < /dev/null ||
     { echo "oma: OMA_SUBMIT: ssh-keygen could not sign with $key; sending the pull request"; exit 1; }
-  python3 -I -c 'import json, sys
+  python3 -I -c 'import json, os, sys
 d = sys.argv[1]
-json.dump({"manifest": open(d + "/manifest", encoding="utf-8", newline="").read(), "signature": open(d + "/manifest.sig").read(),
+extra = {"declarations": open(d + "/declarations", encoding="utf-8", newline="").read()} if os.path.exists(d + "/declarations") else {}
+json.dump({"manifest": open(d + "/manifest", encoding="utf-8", newline="").read(), "signature": open(d + "/manifest.sig").read(), **extra,
            "files": json.load(open(d + "/files.json", encoding="utf-8"))}, open(d + "/body.json", "w", encoding="utf-8"), ensure_ascii=False)' "$d" || exit 1
   # the site reads at most SUBMIT_BODY_MAX bytes (lib/submitcore.ts: 8 MB of files, the manifest and 2 MB): a body that
   # JSON's escaping made larger (a file of mostly newlines or backslashes) goes by pull request, as a 413 would
@@ -470,6 +543,7 @@ with open(sys.argv[2], "a", encoding="utf-8") as f:
     for r in o.get("rejected", []): f.write("%d\t%s\t%s\t%s%s\n" % (time.time(), o["submission"], r["path"], r["reason"], " (receipt %s)" % r["receipt"] if r.get("receipt") else ""))
 print("oma: the site receipted %d files (submission %s, %s mode)%s" % (len(o.get("receipts", [])), o["submission"], o.get("mode"),
       "; %d left out: %s" % (len(o["rejected"]), ", ".join("%s %s" % (r["path"], r["reason"]) for r in o["rejected"])) if o.get("rejected") else ""))
+if o.get("declared") is True: print("oma: the site keeps your declarations (site_declarations) privately with it")
 open(sys.argv[3], "w").write(o["submission"])
 # taken for good (live): a file with a receipt; one identical to an earlier receipt of it by someone else at that path
 # that LANDED ("identical_to_an_earlier_receipt": theirs came first and is on main); or "already_received", your own
@@ -833,6 +907,7 @@ if g: print(("ASSEMBLE    " if g.get("action") == "assemble" else "NEXT ACTION "
 check)
   [ $# -ge 1 ] || die "usage: check <id>"
   OMA_FC="$FC" $CHECK "$(file_of "$1")" "$STATE/verdict.json" || true
+  telemetry_check "$1"
   python3 -I -c 'import json;d=json.load(open("'"$STATE"'/verdict.json"));print(d["verdict"].upper()+":", d["reason"]);
 import sys; sys.exit(0 if d["verdict"]=="accepted" else 1)' || { tail -c 3000 <(jget log < "$STATE/verdict.json"); exit 1; }
   ;;
@@ -905,6 +980,7 @@ submit)
     fi
     [[ "$(git hash-object -w --path="$FILE" -- "$FILE")" == "$SUBMITTED" ]] || die "the candidate changed; check it again"
     batch_add "$FILE" "$SUBMITTED" "$TARGET" "$L"
+    telemetry_note "$SUBMITTED" "$ID" "$TARGET"   # (OMA_TELEMETRY=1 only)
     # its problem is released when the file goes out (release_sent); meanwhile its lease is kept alive (this submit beat it)
     [[ $L == none ]] || { mkdir -p "$BATCH_DIR/beats"; date +%s > "$BATCH_DIR/beats/$L"; }
     echo "oma: $FILE passed and waits in your batch ($(batch_count) files)."

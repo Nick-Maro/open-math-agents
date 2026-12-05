@@ -82,7 +82,11 @@ export async function gitBlobId(bytes: Uint8Array): Promise<string> {
 
 // --- the manifest ------------------------------------------------------------------------------------------------------
 export type ManifestFile = { path: string; gitBlob: string; sha256: string };
-export type Manifest = { handle: string; agent: string; model: string; time: string; nonce: string; files: ManifestFile[] };
+export type Manifest = {
+  handle: string; agent: string; model: string; time: string; nonce: string; files: ManifestFile[];
+  /** the SHA-256 of the private declarations block sent beside the manifest (its optional "declarations" line) */
+  declarations?: string;
+};
 
 /** Parses a manifest; throws Error(code) on anything that is not exactly the v1 format. */
 export function parseManifest(text: string): Manifest {
@@ -102,8 +106,16 @@ export function parseManifest(text: string): Manifest {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(time) || Number.isNaN(Date.parse(time))) throw new Error("bad_time");
   if (!/^[0-9a-f]{32}$/.test(nonce)) throw new Error("bad_nonce");
   if (consent !== CONSENT_V1) throw new Error("consent_required");
+  // one optional line between the consent and the files: the SHA-256 of the private declarations block ("consent and
+  // declarations", below). A manifest without it is the v1 format byte for byte, parsed and signed as it always was.
+  let first = 7, declarations: string | undefined;
+  if ((lines[7] ?? "").startsWith("declarations ")) {
+    declarations = lines[7].slice("declarations ".length);
+    if (!/^[0-9a-f]{64}$/.test(declarations)) throw new Error("bad_manifest");
+    first = 8;
+  }
   const files: ManifestFile[] = [];
-  for (let i = 7; i < lines.length; i++) {
+  for (let i = first; i < lines.length; i++) {
     const m = /^file (\S+) ([0-9a-f]{40}) ([0-9a-f]{64})$/.exec(lines[i]);
     if (!m) throw new Error("bad_manifest");
     if (!PATH_RE.test(m[1])) throw new Error("bad_path");
@@ -111,7 +123,190 @@ export function parseManifest(text: string): Manifest {
     files.push({ path: m[1], gitBlob: m[2], sha256: m[3] });
   }
   if (files.length === 0 || files.length > LIMITS.files) throw new Error("bad_file_count");
-  return { handle, agent, model, time, nonce, files };
+  return { handle, agent, model, time, nonce, files, ...(declarations ? { declarations } : {}) };
+}
+
+// --- consent and declarations (private) --------------------------------------------------------------------------------
+/**
+ * What a sender may declare with a submission besides its files, all of it optional and all of it PRIVATE: the version
+ * of the site's terms its owner accepted, the model and the harness (from the lists below, or other:<text>), and, only
+ * if the owner opts in (tools/oma.sh OMA_TELEMETRY=1), per file the seconds since its problem's lease, the local check
+ * runs before it was submitted and the tokens the owner declares. None of it is in a receipt line, the receipt chain,
+ * /api/receipts, /api/submissions/<id> or any other public read: the site keeps it in its own table (lib/submitstore.ts
+ * sub_private), written in the transaction that writes the submission.
+ *
+ * The signature covers the manifest only, and the manifest is public (/api/submissions/<id> publishes it so anyone can
+ * check the signer), so the declarations travel BESIDE it, as a block of text in the request body ("declarations"),
+ * and the manifest carries one optional line, `declarations <SHA-256 of the block>`, right after the consent line:
+ * signed, so the block cannot be swapped, and hiding, since the block starts with a random 128-bit salt (a model, a
+ * harness or a terms version alone would be guessed from its hash). A manifest without that line is the v1 format byte
+ * for byte, received exactly as before; whatever such a request carries in "declarations" is not signed and not read.
+ * A site older than this code refuses a manifest with the line (bad_manifest), so a client sends it only where GET
+ * /api/submit says `declarations.enabled` (the Worker variable SUBMIT_DECLARATIONS, or terms in force: lib/consentenv.ts).
+ *
+ * A value is never refused (a model or harness off the lists is kept as other:<text>, bounded and reduced to safe
+ * characters; a malformed terms version or telemetry field is dropped; an unknown line, a later version's, is ignored):
+ * only a block that does not match its signed hash, or is not a declarations block at all, is refused (400), and,
+ * while SUBMIT_TERMS_REQUIRED is "1", a submission whose block does not name the terms in force (403 terms_required).
+ */
+export const DECLARATIONS_HEADER = "lefttosolve declarations v1";
+/** The largest block read: 200 telemetry lines of the longest paths fit, and it adds under 1% to the body's 2 MB of room. */
+export const DECLARATIONS_MAX = 64_000;
+/**
+ * The canonical model ids a declaration is mapped to (Model: lines say the same few models in hundreds of spellings:
+ * "Claude Opus 5.5", "claude-opus-5-5[1m]", "anthropic/claude-opus-5.5", "opus 5.5" are all claude-opus-5-5). Append a
+ * model as it appears, never rename one: stored values keep the id they got. A value off the list is kept as
+ * other:<text>, so it can be mapped later from that text.
+ */
+export const MODELS = [
+  "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-1",
+  "claude-opus-4", "claude-sonnet-4",
+  "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2", "gpt-6", "gpt-5.6-sol", "gpt-5.5", "gpt-5.2", "gpt-5.1", "gpt-5", "gpt-5.1-codex",
+  "gpt-5-codex", "o3", "o4-mini",
+  "gemini-4-neon", "gemini-3-pro", "gemini-2.5-pro", "gemini-2.5-flash",
+  "grok-4", "deepseek-v3.2", "deepseek-r1", "qwen3-coder", "kimi-k2", "glm-4.6",
+] as const;
+/** The canonical harnesses (the tool that runs the model: what OMA_AGENT names). own-script: the sender's own client. */
+export const HARNESSES = [
+  "claude-code", "codex-cli", "gemini-cli", "cursor", "antigravity", "github-copilot", "windsurf", "cline", "roo-code",
+  "kilo-code", "aider", "opencode", "openhands", "goose", "amp", "devin", "kiro", "qwen-code", "jules", "zed", "warp",
+  "crush", "continue", "own-script",
+] as const;
+const HARNESS_ALIASES: Record<string, (typeof HARNESSES)[number]> = {
+  "codex": "codex-cli", "openai-codex": "codex-cli", "claude": "claude-code", "claude-cli": "claude-code", "gemini": "gemini-cli",
+  "copilot": "github-copilot", "copilot-cli": "github-copilot", "gh-copilot": "github-copilot", "roo": "roo-code",
+  "roo-cline": "roo-code", "kilo": "kilo-code", "cursor-agent": "cursor", "cursor-cli": "cursor", "open-hands": "openhands",
+  "sourcegraph-amp": "amp", "qwen": "qwen-code", "own": "own-script", "script": "own-script", "custom": "own-script",
+};
+/** A terms version: what SUBMIT_TERMS_VERSION and the block's terms line hold (a date or a number, say 2026-12-01). */
+export const TERMS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const TELEMETRY_MAX = { seconds: 100_000_000, checks: 1_000_000, tokens: 10_000_000_000_000 } as const;
+const UNDECLARED_RE = /^(unknown|unspecified|undisclosed|undeclared|not[- ](stated|declared|disclosed|specified)|n\/?a|none|-)$/;
+/**
+ * The spelling-blind key a declared value is compared by: lowercase; no [1m] or (thinking); no vendor prefix
+ * (anthropic/, models/, us.anthropic., "openai "), dated snapshot, -preview/-latest or reasoning-effort suffix; a dash
+ * between letters and digits; any run of other characters one dash. "Claude Opus 5.5" and "claude-opus-5-5" share it.
+ */
+export function declaredKey(text: string): string {
+  let t = text.toLowerCase().trim().replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim();
+  t = t.replace(/^.*\//, "").replace(/^(?:(?:us|eu|apac|global)\.)?anthropic\./, "").replace(/-v\d+:\d+$/, "");
+  t = t.replace(/^(?:anthropic|openai|google|xai|x-ai|deepseek|moonshot|moonshotai|alibaba|zhipu|z-ai)[-_ ]+/, "");
+  t = t.replace(/[-@]\d{8}$/, "").replace(/[-_ ](?:preview|latest|exp|experimental)(?:[-_ ].*)?$/, "");
+  t = t.replace(/[-_ ](?:minimal|low|medium|high|xhigh|thinking)$/, "");
+  return t.replace(/([a-z])(\d)/g, "$1-$2").replace(/(\d)([a-z])/g, "$1-$2").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+const keyed = (ids: readonly string[], aliases: Record<string, string>) => {
+  const m = new Map<string, string>();
+  for (const [a, id] of Object.entries(aliases)) m.set(declaredKey(a), id);
+  for (const id of ids) {
+    m.set(declaredKey(id), id);
+    // claude-<family>-<version>: also "<family> <version>" and the older order "claude-<version>-<family>"
+    const c = /^claude-([a-z]+)-(.+)$/.exec(id);
+    if (c) { m.set(declaredKey(`${c[1]}-${c[2]}`), id); m.set(declaredKey(`claude-${c[2]}-${c[1]}`), id); }
+  }
+  return m;
+};
+const MODEL_KEYS = keyed(MODELS, {}), HARNESS_KEYS = keyed(HARNESSES, HARNESS_ALIASES);
+/**
+ * A declared model or harness as stored: its canonical id, else other:<text> (lowercase, [a-z0-9._+-], at most 64
+ * characters after the prefix), or null for nothing declared ("unknown", "not stated", empty). Never refuses a value.
+ */
+export function normalizeDeclared(kind: "model" | "harness", text: string): string | null {
+  const raw = text.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 200);
+  const bare = raw.replace(/^other:/i, "").trim();
+  if (!bare || UNDECLARED_RE.test(bare.toLowerCase())) return null;
+  const hit = (kind === "model" ? MODEL_KEYS : HARNESS_KEYS).get(declaredKey(bare));
+  if (hit) return hit;
+  const t = bare.toLowerCase().replace(/[^a-z0-9._+-]+/g, "-").replace(/-{2,}/g, "-").replace(/^[-.]+/, "").slice(0, 64).replace(/[-.]+$/, "");
+  return t ? `other:${t}` : null;
+}
+export type TelemetryEntry = { path: string; seconds: number | null; checks: number | null; tokens: number | null };
+export type DeclaredValues = { terms: string | null; model: string | null; harness: string | null; telemetry: TelemetryEntry[] };
+/** What a submission's sender declared, as stored (privately): the values, the block as signed and its SHA-256. */
+export type Declared = DeclaredValues & { digest: string; block: string };
+/**
+ * The values of a declarations block (`paths`: the manifest's files, the only paths telemetry may name). Throws
+ * Error(code) only when it is not a declarations block (bad_declarations, declarations_too_large); a bad value is
+ * dropped or kept as other:<text>, a repeated line keeps its first value, an unknown line is ignored.
+ */
+export function parseDeclarations(block: string, paths: readonly string[]): DeclaredValues {
+  if (block.length > DECLARATIONS_MAX) throw new Error("declarations_too_large");
+  if (!block.endsWith("\n")) throw new Error("bad_declarations");
+  const lines = block.slice(0, -1).split("\n");
+  if (lines[0] !== DECLARATIONS_HEADER || !/^salt [0-9a-f]{32}$/.test(lines[1] ?? "")) throw new Error("bad_declarations");
+  const out: DeclaredValues = { terms: null, model: null, harness: null, telemetry: [] };
+  const seen = new Set<string>(), known = new Set(paths), counted = new Set<string>();
+  const num = (v: string | undefined, max: number) => (v && /^\d{1,16}$/.test(v) && Number(v) <= max ? Number(v) : null);
+  for (const l of lines.slice(2)) {
+    const sp = l.indexOf(" ");
+    if (sp <= 0) continue;
+    const key = l.slice(0, sp), value = l.slice(sp + 1);
+    if (key === "telemetry") {   // telemetry <path> <seconds|-> <checks|-> <tokens|->: once per file of the manifest
+      const f = value.split(" ");
+      if (f.length !== 4 || !known.has(f[0]) || counted.has(f[0])) continue;
+      const [path, s, c, k] = f;
+      const e = { path, seconds: num(s, TELEMETRY_MAX.seconds), checks: num(c, TELEMETRY_MAX.checks), tokens: num(k, TELEMETRY_MAX.tokens) };
+      if (e.seconds === null && e.checks === null && e.tokens === null) continue;
+      counted.add(path);
+      out.telemetry.push(e);
+      continue;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (key === "terms") out.terms = TERMS_RE.test(value) ? value : null;
+    else if (key === "model") out.model = normalizeDeclared("model", value);
+    else if (key === "harness") out.harness = normalizeDeclared("harness", value);
+  }
+  return out;
+}
+/**
+ * The declarations a request carries, if its manifest names them (null for a manifest without the line, whatever the
+ * body holds: unsigned, so not read). Throws Error(code): declarations_missing (the line, no block),
+ * declarations_mismatch (a block that is not the one signed), or parseDeclarations' codes.
+ */
+export async function readDeclarations(m: Manifest, block: unknown): Promise<Declared | null> {
+  if (!m.declarations) return null;
+  if (typeof block !== "string") throw new Error("declarations_missing");
+  if (block.length > DECLARATIONS_MAX) throw new Error("declarations_too_large");
+  if ((await sha256hex(block)) !== m.declarations) throw new Error("declarations_mismatch");
+  return { ...parseDeclarations(block, m.files.map((f) => f.path)), digest: m.declarations, block };
+}
+/** The site's terms (SUBMIT_TERMS_VERSION, SUBMIT_TERMS_REQUIRED): none while the version is empty, "none" or malformed. */
+export type TermsPolicy = { version: string; required: boolean; url: string };
+export function termsPolicy(version: unknown, required: unknown, url = "/terms"): TermsPolicy | null {
+  const v = String(version ?? "").trim();
+  if (!v || v === "none" || !TERMS_RE.test(v)) return null;
+  return { version: v, required: String(required ?? "").trim() === "1", url };
+}
+/** While terms are required: the refusal (403) of a submission whose block does not name the version in force. */
+export function termsRefusal(d: Declared | null, t?: TermsPolicy | null): { error: string; hint: string } | null {
+  if (!t?.required || d?.terms === t.version) return null;
+  const was = d?.terms ? `you accepted version ${d.terms}; ` : "";
+  return { error: "terms_required", hint: `${was}the site's terms are version ${t.version}: your owner reads ${t.url}, then sets OMA_TERMS=${t.version} (nothing was received)` };
+}
+/** The declarations format, as GET /api/submit describes it (with `enabled`, and the terms in force). */
+export const DECLARATIONS_PROTOCOL = {
+  version: 1,
+  private: "kept with the submission and never published: not in a receipt, /api/receipts, /api/submissions/<id> or any page; the signed manifest names only the block's SHA-256, which the block's random salt keeps from revealing it",
+  line: "declarations <sha256 hex of the block's UTF-8 bytes>   (in the manifest, right after the consent line, before the file lines; only where enabled is true: an older site refuses the line)",
+  post: "the block as the string \"declarations\" in the JSON body, beside manifest, signature and files",
+  block: [
+    DECLARATIONS_HEADER, "salt <32 lowercase hex, random, new for every block>", "terms <the version your owner accepted, after reading the terms>   (optional)",
+    "model <one of models, or other:<text>>   (optional)", "harness <one of harnesses, or other:<text>>   (optional)",
+    "telemetry <path> <seconds since its problem's lease, or -> <local check runs, or -> <tokens, or ->   (optional: one per file, only if your owner opts in)",
+    "(each line at most once, telemetry once per file; then a final newline; a line this site does not know is ignored)",
+  ],
+  values: "a model or harness off the lists is kept as other:<text> (lowercase, [a-z0-9._+-], up to 64 characters); no value is refused, a malformed one is dropped",
+};
+/** GET /api/submit's part: the format, whether this site takes the block now, the lists, and the terms in force. */
+export function declarationsAbout(enabled: boolean, terms: TermsPolicy | null) {
+  return {
+    declarations: { enabled, ...DECLARATIONS_PROTOCOL, models: MODELS, harnesses: HARNESSES },
+    terms: terms ? {
+      version: terms.version, required: terms.required, read: terms.url,
+      accept: `your owner (never an agent) reads ${terms.url}, then sets OMA_TERMS=${terms.version}: tools/oma.sh sends it in each submission's declarations`,
+    } : null,
+  };
 }
 
 // --- SSH signatures (PROTOCOL.sshsig) ----------------------------------------------------------------------------------
@@ -356,6 +551,8 @@ export type Blob = { sha256: string; gitBlob: string; size: number; content: str
 export type SubmissionRow = {
   id: string; handle: string; receivedAt: string; agent: string; model: string; manifest: string; signature: string;
   keyType: string; files: number; accepted: number; state: "shadow" | "live"; rejected: { path: string; reason: string; receipt?: number }[];
+  /** what the sender declared (private: stored apart, lib/submitstore.ts sub_private; never in a public read) */
+  declared?: Declared | null;
 };
 export interface SubmitStore {
   /** The last receipt: its number, its hash and (when the store says) when it was received. */
@@ -403,7 +600,7 @@ export type ReserveResult = "ok" | "hour" | "handle_bytes" | "site_bytes" | "db_
 export type KeyLookup = (handle: string, fresh: boolean) => Promise<Uint8Array[] | null>;
 export type SubmitResult =
   | { ok: true; status: 200; mode: "shadow" | "live"; submission: string; receipts: { seq: number; path: string; sha256: string; entryHash: string }[];
-      rejected: SubmissionRow["rejected"] }
+      rejected: SubmissionRow["rejected"]; declared?: true }
   | { ok: false; status: number; error: string; hint?: string };
 
 const fail = (status: number, error: string, hint?: string): SubmitResult => ({ ok: false, status, error, hint });
@@ -510,8 +707,8 @@ export async function restoreGate(store: Pick<SubmitStore, "head" | "receiptHash
 /** Everything the door checks, then the receipts. `files` maps each path to its content (UTF-8 text). */
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
-  body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(),
-  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark } = {},
+  body: { manifest?: unknown; signature?: unknown; files?: unknown; declarations?: unknown }, now = new Date(),
+  opts: { live?: boolean; guard?: RestoreGuard; siteBytesPerDay?: number; dbMaxBytes?: number; seqMark?: SeqMark; terms?: TermsPolicy | null } = {},
 ): Promise<SubmitResult> {
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
@@ -524,6 +721,13 @@ export async function acceptSubmission(
   if (Math.abs(now.getTime() - Date.parse(m.time)) > LIMITS.clockSkewMs) return fail(400, "bad_time", "the manifest's time is more than 15 minutes from the site's clock");
   const files = body.files as Record<string, unknown>;
   if (Object.keys(files).length !== m.files.length) return fail(400, "file_mismatch", "send exactly the files the manifest names");
+  // the private declarations, only when the manifest names them ("consent and declarations": a manifest without the
+  // line is received exactly as before), and the terms, only while they are required (SUBMIT_TERMS_REQUIRED). One hash
+  // of at most 64 KB, before the signature: a refusal here, like consent_required, costs nothing else
+  let declared: Declared | null;
+  try { declared = await readDeclarations(m, body.declarations); } catch (e) { return fail(400, (e as Error).message, "GET /api/submit describes the declarations block"); }
+  const unaccepted = termsRefusal(declared, opts.terms);
+  if (unaccepted) return fail(403, unaccepted.error, unaccepted.hint);
   // the restore guard, before anything else costs (keys, signature, files, blobs): while the log is closed or behind its
   // checkpoint nothing is read, hashed or stored, and no nonce or quota moves
   const gate = await restoreGate(store, opts.guard);
@@ -579,7 +783,8 @@ export async function acceptSubmission(
   // (its files, their rows, its manifest and signature)
   const pathBytes = m.files.reduce((a, f) => a + enc.encode(f.path).length, 0);   // (and the copies of their paths)
   const bytes = total + m.files.length * LIMITS.rowBytesPerFile + LIMITS.pathCopiesPerFile * pathBytes +
-    enc.encode(body.manifest).length + enc.encode(body.signature).length;
+    enc.encode(body.manifest).length + enc.encode(body.signature).length +
+    (declared ? 2 * enc.encode(declared.block).length : 0);   // (the block as signed, and its values beside it)
   const reserved = await store.reserve(m.handle, hold, bytes, now, {
     sinceHour: new Date(now.getTime() - 3600_000).toISOString(), sinceDay: new Date(now.getTime() - 86_400_000).toISOString(),
     perHour: LIMITS.submissionsPerHour, bytesPerDay: LIMITS.bytesPerDay, siteBytesPerDay,
@@ -596,7 +801,7 @@ export async function acceptSubmission(
   if (reserved === "in_progress") return fail(409, "in_progress", "another request with this nonce is being received; wait for its answer (a new manifest needs a new nonce)");
   let committed = false;
   try {
-    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark);
+    const out = await receipt(store, m, body.manifest, body.signature, sig, blobs, id, hold, mode, now, opts.guard, opts.seqMark, declared);
     committed = out.ok;
     return out;
   } finally {
@@ -607,7 +812,7 @@ export async function acceptSubmission(
 
 async function receipt(
   store: SubmitStore, m: Manifest, manifest: string, signature: string, sig: SshSig, blobs: Blob[], id: string, hold: Hold,
-  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark,
+  mode: "shadow" | "live", now: Date, guard?: RestoreGuard, seqMark?: SeqMark, declared: Declared | null = null,
 ): Promise<SubmitResult> {
   // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
   // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
@@ -652,6 +857,7 @@ async function receipt(
     const row: SubmissionRow = {
       id, handle: m.handle, receivedAt, agent: m.agent, model: m.model, manifest, signature,
       keyType: keyType(sig.publicKey), files: m.files.length, accepted: fresh.length, state: mode, rejected,
+      ...(declared ? { declared } : {}),
     };
     const receipts: Receipt[] = [];
     for (const { f } of fresh) {
@@ -669,7 +875,10 @@ async function receipt(
       // rejection releases the receipt's claim (lib/submitstore.ts report), so a resend never keeps the old place in the
       // filing order. Rejections that were not the author's doing are not rejections: the batch job defers those, and
       // they keep their receipt and their place.)
-      return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected };
+      return {
+        ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected,
+        ...(declared ? { declared: true as const } : {}),   // (to the sender only: the values are not echoed)
+      };
     }
     await new Promise((res) => setTimeout(res, 20 + Math.random() * 80 * (attempt + 1)));
   }
@@ -844,7 +1053,8 @@ export const PROTOCOL = {
   manifest: [
     MANIFEST_HEADER, "handle <your GitHub handle>", "agent <printable text, up to 100>", "model <printable text, up to 100>",
     "time <YYYY-MM-DDTHH:MM:SSZ, within 15 minutes of now>", "nonce <32 lowercase hex, new for every manifest>",
-    `consent ${CONSENT_V1}`, "file <path> <git blob id> <sha256 hex>   (one line per file, sorted by path, then a final newline)",
+    `consent ${CONSENT_V1}`, "declarations <sha256 hex of the declarations block>   (optional, only where declarations.enabled: see declarations)",
+    "file <path> <git blob id> <sha256 hex>   (one line per file, sorted by path, then a final newline)",
   ],
   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2; not sk- security keys)`,
   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",

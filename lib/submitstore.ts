@@ -4,7 +4,7 @@
  * The schema is created on first use (CREATE ... IF NOT EXISTS), once per isolate.
  */
 import type {
-  Blob, CommitLimits, CreditReceipt, CreditState, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
+  Blob, CommitLimits, CreditReceipt, CreditState, DeclaredValues, Hold, QueueFile, QueueResult, QueueStore, Receipt, ReserveLimits, ReserveResult,
   SubmissionRow, SubmitStore,
 } from "@/lib/submitcore";
 
@@ -87,6 +87,13 @@ export const SCHEMA = [
   // The lapsed leases of each receipt (a claim that held it ran out with no report: its job died, e.g. a runner lost,
   // killed or timed out), counted by the claim that finds them (claim, sweepLapsed): n, and the latest. Not attempts.
   `CREATE TABLE IF NOT EXISTS sub_lapses (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL, last_at TEXT NOT NULL)`,
+  // The private side of a submission (lib/submitcore.ts "consent and declarations"): what its sender declared besides
+  // the files (the terms version accepted, model, harness, telemetry as JSON), the block as signed and its SHA-256 (the
+  // manifest's declarations line). Apart from sub_submissions, whose rows the public reads serve, so no public read
+  // reaches it by a SELECT *; written in commit's transaction, only for a manifest that names a block. (Created on
+  // first use, like the tables above: an existing database gets it at the next isolate start.)
+  `CREATE TABLE IF NOT EXISTS sub_private (id TEXT PRIMARY KEY, terms TEXT, model TEXT, harness TEXT, telemetry TEXT,
+     digest TEXT NOT NULL, block TEXT NOT NULL) WITHOUT ROWID`,
 ];
 /**
  * One-time fills of tables added after the queue had rows, run by init only while the table is empty. They used to be
@@ -378,6 +385,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         `INSERT INTO sub_submissions (id, handle, received_at, agent, model, manifest, signature, key_type, files, accepted, state, rejected)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(sub.id, sub.handle, sub.receivedAt, sub.agent, sub.model, sub.manifest, sub.signature, sub.keyType, sub.files, sub.accepted, sub.state, JSON.stringify(sub.rejected)),
+      // what the sender declared, privately (sub_private), with the submission or not at all
+      ...(sub.declared ? [this.db.prepare(
+        "INSERT INTO sub_private (id, terms, model, harness, telemetry, digest, block) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).bind(sub.id, sub.declared.terms, sub.declared.model, sub.declared.harness,
+        sub.declared.telemetry.length ? JSON.stringify(sub.declared.telemetry) : null, sub.declared.digest, sub.declared.block)] : []),
       // seq is the primary key: if another submission took the next numbers since head() was read, this whole batch
       // fails and the caller re-reads the head and seals its receipts again; so every receipt names the hash before it
       ...receipts.map((r) => this.db.prepare(
@@ -436,6 +448,19 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
         ...(x.q_state ? { state: x.q_state === "claimed" ? "queued" : x.q_state, ...(x.q_sha ? { landed: x.q_sha } : {}), ...(x.q_state === "rejected" || x.q_state === "quarantined" ? { reason: x.q_reason ?? "" } : {}) } : {}),
       })),
     };
+  }
+  /**
+   * What the sender of submission `id` declared (sub_private), or null: PRIVATE, for a read the sender alone may make
+   * (no public endpoint calls this; the submission view above never joins the table).
+   */
+  async declared(id: string): Promise<(DeclaredValues & { digest: string }) | null> {
+    await this.init();
+    const r = await this.db.prepare("SELECT terms, model, harness, telemetry, digest FROM sub_private WHERE id = ?").bind(id)
+      .first<{ terms: string | null; model: string | null; harness: string | null; telemetry: string | null; digest: string }>();
+    if (!r) return null;
+    let telemetry: DeclaredValues["telemetry"] = [];
+    try { telemetry = r.telemetry ? JSON.parse(r.telemetry) : []; } catch { telemetry = []; }
+    return { terms: r.terms ?? null, model: r.model ?? null, harness: r.harness ?? null, telemetry, digest: r.digest };
   }
 
   // --- the queue (phase 2) -------------------------------------------------------------------------------------------

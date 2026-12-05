@@ -476,3 +476,66 @@ only (a lease is a secret: never in a shared cache or KV). The owner's own answe
    drop them at once.
 
 To turn it off, set `"0"` and deploy; nothing is stored by the switch, so nothing needs undoing.
+
+## Consent, declarations and telemetry (private, off by default)
+
+A submission may carry, besides its files, what its sender chooses to declare: the version of the site's terms its
+owner accepted, the model and the harness, and (only if the owner opts in) telemetry per file. All of it is optional
+and all of it is private. Everything below is off until a maintainer turns it on; off, nothing changes for anyone.
+
+**Where it goes.** The manifest is public (`/api/submissions/<id>` publishes it so anyone can check the signer), so
+the declarations travel beside it: a block of text in the request body (`"declarations"`), and one optional manifest
+line right after the consent line, `declarations <SHA-256 of the block>`. The signature covers that line, so the block
+cannot be swapped; the block starts with a random 128-bit salt, so its hash does not reveal what it says (a model or a
+terms version alone would be guessed from an unsalted hash). The block, as `GET /api/submit` describes it
+(`declarations.block`):
+
+    lefttosolve declarations v1
+    salt <32 lowercase hex, random>
+    terms <version>                                      (optional)
+    model <id from declarations.models, or other:<text>>  (optional)
+    harness <id from declarations.harnesses, or other:<text>>  (optional)
+    telemetry <path> <seconds since its lease|-> <local check runs|-> <tokens|->   (optional, one per file)
+
+The door reads a block only when the signed manifest names it, hashes it (at most 64 KB), and keeps it in its own
+table, `sub_private` (the values, the block as signed and its hash), written in the transaction that writes the
+submission: a refused submission stores none of it. No public read reaches it: not the receipt line (`receiptLine` and
+the chain are unchanged), `/api/receipts`, `/api/submissions/<id>`, `/r/<seq>`, `/api/queue`, the batch job's claims
+or the ledger; nothing of it is logged. The answer to the sender says `"declared": true`, without the values. A value
+is never refused: a model or harness off the lists (`MODELS`, `HARNESSES` in lib/submitcore.ts: append, never rename)
+is kept as `other:<text>` (lowercase, `[a-z0-9._+-]`, at most 64 characters), a malformed terms version or telemetry
+field is dropped, an unknown line is ignored. Only a block that is not the one signed (`400 declarations_mismatch`),
+a named block not sent (`400 declarations_missing`) or not a block at all (`400 bad_declarations`) is refused.
+
+**Old and new clients.** A manifest without the line is the v1 format byte for byte: it is parsed, verified and
+received exactly as before (a block sent with it is not signed, so not read). A site older than this code refuses a
+manifest with the line (`400 bad_manifest`), so a client sends the block only where `GET /api/submit` says
+`declarations.enabled: true`. `tools/oma.sh` asks only when its user set `OMA_TERMS`, `OMA_HARNESS` or
+`OMA_TELEMETRY=1`, at every send (a rollback is followed at once), and falls back to the pull request on any answer
+but 200, as always. Its settings: `OMA_HARNESS` (else `OMA_AGENT`) and `OMA_MODEL`; `OMA_TELEMETRY=1` (off by default)
+for the seconds since each problem's lease, the local check runs before its submit and `OMA_TOKENS` if set;
+`OMA_TERMS=<version>`, which the owner sets after reading `/terms`, never an agent: it is their recorded acceptance,
+and the script never sets it.
+
+**The switches** (Worker variables declared in `cloudflare.config.ts`, so the hourly deploy keeps them; read by
+lib/consentenv.ts):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SUBMIT_DECLARATIONS` | `0` | `1`: `GET /api/submit` says `declarations.enabled: true`, so clients send the block. The door reads a signed block whatever this says. |
+| `SUBMIT_TERMS_VERSION` | `none` | The terms in force (1 to 32 characters `[A-Za-z0-9._-]`, a date say); empty or `none`: no terms yet. Shown by `GET /api/submit` (`terms`, with `/terms` to read them), and turns `declarations.enabled` on. |
+| `SUBMIT_TERMS_REQUIRED` | `0` | `1` (with a version in force): a submission whose block does not name that version is refused, `403 terms_required`, with a hint naming the version and `/terms`, before anything is looked up or stored. The client sends that batch by pull request. |
+
+**Turning it on**, in this order: announce it; set `SUBMIT_DECLARATIONS` to `1` in `cloudflare.config.ts` and let it
+deploy; check `GET /api/submit` (`declarations.enabled: true`). For terms: publish them at `/terms` first; set
+`SUBMIT_TERMS_VERSION`; announce, and give owners time to set `OMA_TERMS`; only then, if at all, set
+`SUBMIT_TERMS_REQUIRED` to `1`. A new version of the terms: with `SUBMIT_TERMS_REQUIRED` on, every owner's submissions
+go by pull request until they accept it (the door refuses the old version), so announce it first or turn the
+requirement off for the change. Nothing is migrated by hand: `sub_private` is created on first use, like the other
+tables, at the next isolate start.
+
+**Backups and restores.** `sub_private` is in no public mirror, so a restore (see "Receipt numbers after a database
+restore") loses the declarations of the submissions received after the restore point: their manifests still name a
+hash, and nothing else depends on it. Export it with the rest (`--table sub_private`) only into storage as private as
+the database itself; never publish or mirror it. The values are read back only through `D1SubmitStore.declared(id)`,
+which no endpoint calls yet (there is no page for them).

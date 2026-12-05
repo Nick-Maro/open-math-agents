@@ -136,6 +136,12 @@ class H(BaseHTTPRequestHandler):
         if u.path.startswith("/api/problems/"):
             n = q.get("reduction", "1")
             return self.send(200, {"reductionSkeleton": f"import X\nnamespace OMA.R_{n}\ndef H1 : Prop := sorry\nend OMA.R_{n}\n"})
+        if u.path == "/api/submit" and self.command == "GET":
+            # what the site says it takes (declarations, terms): the JSON in a file "submit_about" next to the log; without
+            # it, a 404 as before (an older site, which takes no declarations)
+            about = os.path.join(os.path.dirname(LOG), "submit_about")
+            if os.path.exists(about): return self.send(200, open(about).read())
+            return self.send(404, {"error": "mock: unknown path"})
         if u.path == "/api/submit" and self.command == "POST":
             # the site's intake: checks the signature with ssh-keygen (format and key, not GitHub), answers in the mode the
             # test asked for (a file "submit_mode" next to the log: shadow, live or an HTTP status)
