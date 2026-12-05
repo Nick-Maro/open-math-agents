@@ -21,6 +21,8 @@
 # SITE_LANE_ERROR_SECONDS (60). Receipt numbers reused (exit 5): an error annotation, and the lane stops (every claim
 # stops there until the site's log is put right, docs/site-submissions.md).
 # Needs what tools/site_batch.sh needs (REPO, WS, BC, GH_TOKEN, the OIDC token, OMA_FC, ELAN_HOME) and gh for the list.
+# The claims' log it prints, and the annotation quoted from it, are tools/site_batch.sh's own: with SITE_VERDICTS_PRIVATE
+# on (passed down as it is), counts and receipt numbers only (docs/private-checking.md); this lane's lines are counts.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }

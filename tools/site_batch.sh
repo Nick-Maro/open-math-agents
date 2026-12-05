@@ -28,6 +28,9 @@
 # SITE_RENEW_SECONDS (the claim's lease renewed this often while the run lasts, 600), SITE_ORDER_RETRY_SECONDS (a file
 # behind an earlier open pull request or batch is tried again after this long, 7200; at least 900). Run it more often than every 6
 # hours (KEEP_GAP_HOURS, lib/submitstore.ts).
+# SITE_VERDICTS_PRIVATE (off unless 1, true, yes or on; batch-pr.yml passes the repository variable of that name): the
+# log names the site's submissions only by counts, the claim and receipt numbers, never by file, author, the checker's
+# text or git's (below, "Private verdicts"); SITE_DETAIL_LOG (a file, with it on) gets the lines it shortens, in full.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
@@ -47,6 +50,28 @@ log() { echo "$(date -u +%H:%M:%S) $*" >&2; }
 # a filed-early proof let through, a prerequisite taken as missing); an unreadable tree is "unknown", never "absent".
 on_tree() { local o; o=$("${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2; [[ -n $o ]]; }
 die() { log "$1"; exit "${2:-1}"; }
+# Private verdicts. The log of a batch-pr.yml run is public with the run, for as long as the repository keeps its logs,
+# and it is re-printed by the loop and the lanes (tools/batch_pr.sh site_pass, tools/site_lane.sh) and quoted in the
+# run's annotation when receipt numbers are reused. Off (the default), it names each checked file with its verdict and
+# the checker's reason (Lean's errors, the lint's), a refused push with git's answer, and a halted claim with its
+# authors, as it always has. On, a line about the site's submissions gives only counts, the claim, receipt numbers and
+# commits on main: what each file came to goes to the site alone (the report, stored with the receipt), where its
+# author reads it; what lands on main, its Receipt: and Submitted-by: lines and its credit do not change. A line the
+# flag shortens or drops is written in full, with its time, to SITE_DETAIL_LOG when that is set (a file the operator
+# keeps off GitHub: docs/private-checking.md), and nowhere else.
+pv=${SITE_VERDICTS_PRIVATE:-}; case ${pv,,} in 1|true|yes|on) PRIVATE=1 ;; *) PRIVATE=0 ;; esac
+DETAIL=""; (( ! PRIVATE )) || DETAIL=${SITE_DETAIL_LOG:-}
+# says <the line, off> <the line, on; empty: none>: a line that names a submission's file or author, or carries what a
+# check, the ledger or git answered about it
+says() {
+  if (( ! PRIVATE )); then log "$1"; return 0; fi
+  [[ -z ${2:-} ]] || log "$2"
+  [[ -z $DETAIL ]] || { log "$1" 2>> "$DETAIL"; } 2> /dev/null || true
+}
+# tally <word>...: each word with its count, "2 accepted, 1 rejected"
+tally() { (( $# )) || return 0; printf '%s\n' "$@" | sort | uniq -c | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }'; }
+# err_of <an answer>: " (<its error code>)" when it is JSON with a plain one, else nothing
+err_of() { local e; e=$(jq -r '.error // empty | strings | select(test("^[a-z_]{1,40}$"))' <<< "$1" 2>/dev/null) || e=""; [[ -z $e ]] || printf ' (%s)' "$e"; }
 
 # --- the site --------------------------------------------------------------------------------------------------------
 live=$(curl -sS -m 20 "$SITE/api/queue" 2>/dev/null | jq -r '.live // false' 2>/dev/null) || live=false
@@ -67,7 +92,8 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
     [[ $code == 200 ]] && { cat "$ao"; rm -f "$ao"; return 0; }
     sleep $(( 5 * t ))
   done
-  log "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)"; rm -f "$ao"; return 1
+  says "the site's queue answered HTTP $code: $(head -c 200 "$ao" 2>/dev/null)" \
+    "the site's queue answered HTTP $code$(err_of "$(head -c 2000 "$ao" 2>/dev/null)")"; rm -f "$ao"; return 1
 }
 if [[ ${1:-} == --release ]]; then
   [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "usage: site_batch.sh --release <receipt number>"
@@ -123,8 +149,8 @@ credit_one() {
   if jq -e '.ok == true' <<< "$out" > /dev/null 2>&1; then echo ok
   elif jq -e '.error | IN("unknown_problem", "unknown_step", "unknown_target", "bad_reduction", "too_many_reductions",
        "not_a_single_new_file", "not_a_proof", "hyps_out_of_range", "bad_request")' <<< "$out" > /dev/null 2>&1; then
-    log "receipt $seq ($p): credit refused for good: ${out:0:160}"; echo refused
-  else log "receipt $seq ($p): credit not recorded: ${out:0:160}"; echo owed; fi
+    says "receipt $seq ($p): credit refused for good: ${out:0:160}" "receipt $seq: credit refused for good$(err_of "$out")"; echo refused
+  else says "receipt $seq ($p): credit not recorded: ${out:0:160}" "receipt $seq: credit not recorded$(err_of "$out")"; echo owed; fi
 }
 credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit action's results
   jq -Rsc 'split("\n") | map(select(length > 0) | split(" ")) |
@@ -141,7 +167,10 @@ if [[ ${1:-} == --sweep ]]; then
       log "receipt $seq: $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
     fi
     on_tree "$c^1" "$p"; ot=$?
-    if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
+    if (( ot == 2 )); then
+      says "receipt $seq: whether $p replaced a file could not be read" "receipt $seq: whether its file replaced one could not be read"
+      printf '%s owed\n' "$seq" >> "$BC/credits"; continue
+    fi
     st=added; (( ot == 0 )) && st=modified
     printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" "$st")" >> "$BC/credits"
   done < <(jq -r '.files[] | [.seq, .path, .landedSha] | @tsv' <<< "$ans")
@@ -296,13 +325,18 @@ same_receipt() {
 # to another author of the same file. Then nothing lands, nothing is reported (the claim lapses; every run stops here)
 # until the site's log is put right (docs/site-submissions.md): landing would put two files under one receipt's link,
 # and recognising the old landing as this receipt's would credit its author for someone else's file.
-reused=""
+# (with private verdicts, the halt names the receipts and the commits on main only: the claimed file and its author are
+# not on main, and this line is also the run's annotation)
+reused="" reused_short=""
 for (( i = 0; i < N; i++ )); do
   while read -r _ lp lh lx lc _; do
-    same_receipt "$i" "$lp" "$lh" "$lx" "$lc" || reused+="receipt ${SEQ[$i]} (${PATHS[$i]}, ${HANDLE[$i]}) landed on main as $lp by $lh in $lc; "
+    same_receipt "$i" "$lp" "$lh" "$lx" "$lc" && continue
+    reused+="receipt ${SEQ[$i]} (${PATHS[$i]}, ${HANDLE[$i]}) landed on main as $lp by $lh in $lc; "
+    reused_short+="receipt ${SEQ[$i]}: its number landed on main in $lc for another receipt; "
   done < <(awk -v s="${SEQ[$i]}" '$1 == s' "$BC/landed-receipts")
 done
-[[ -z $reused ]] || die "the site's receipt numbers are reused (its database restored?): ${reused}nothing lands until it is put right" 5
+[[ -z $reused ]] || { says "the site's receipt numbers are reused (its database restored?): ${reused}nothing lands until it is put right" \
+  "the site's receipt numbers are reused (its database restored?): ${reused_short}nothing lands until it is put right"; exit 5; }
 for (( i = 0; i < N; i++ )); do
   [[ -z ${VERDICT[$i]} ]] || continue
   # (the first landing that is this very receipt, from a claim that held it)
@@ -516,14 +550,17 @@ for kind in missing nohead; do
       "$BC/open-queue.paths" "$BC/open-$kind")
     [[ -n $m_pr ]] || continue
     hold_hours=${SITE_MISSING_HOLD_HOURS:-120}; [[ $hold_hours =~ ^[0-9]+$ ]] || hold_hours=120
+    # (with private verdicts, a receipt is never named beside a batch, whose files would tell which file it may be)
     if [[ $kind == missing && ${SITE_MISSING_HOLD:-1} != 0 && ! -e $BC/open-paths.partial ]] && (( $(date +%s) - AT[i] > hold_hours * 3600 )); then
-      log "error: receipt ${SEQ[$i]} (${PATHS[$i]}) has waited over ${hold_hours} h; batch #$m_pr is still not read: no longer held by it (would hold)"
+      says "error: receipt ${SEQ[$i]} (${PATHS[$i]}) has waited over ${hold_hours} h; batch #$m_pr is still not read: no longer held by it (would hold)" \
+        "error: a receipt has waited over ${hold_hours} h; batch #$m_pr is still not read: no longer held by it (would hold)"
     elif [[ $kind == missing && ${SITE_MISSING_HOLD:-1} != 0 ]]; then
       REASON[$i]="an open batch from another author opened before this file was received (#$m_pr) could not be read yet (filing order)"; WAIT[$i]=1
     elif [[ $kind == missing ]]; then
-      log "would hold: ${SEQ[$i]} ${PATHS[$i]} behind batch #$m_pr (not read in time)"
+      says "would hold: ${SEQ[$i]} ${PATHS[$i]} behind batch #$m_pr (not read in time)" "would hold: ${SEQ[$i]} behind an open batch (not read in time)"
     else
-      log "would hold: ${SEQ[$i]} ${PATHS[$i]} behind batch #$m_pr (head missing or unrelated to main: it cannot land)"
+      says "would hold: ${SEQ[$i]} ${PATHS[$i]} behind batch #$m_pr (head missing or unrelated to main: it cannot land)" \
+        "would hold: ${SEQ[$i]} behind an open batch (head missing or unrelated to main: it cannot land)"
     fi
   done
 done
@@ -577,10 +614,11 @@ for kind in statements reductions proofs; do
     running=$(( running + 1 )); if (( running >= LANES )); then wait -n; running=$(( running - 1 )); fi
   done
   wait
+  again=0
   for i in "${todo[@]}"; do   # a fault or a resource failure may come from sharing the runner: once more, alone
     [[ -z ${LATE[$i]:-} ]] && time_left "$check_max" || continue
     if jq -e '.verdict == "fault" or ((.reason // "") | test("timed? ?out|time limit|memory|resources|killed"; "i"))' "$BC/v.$i.json" >/dev/null 2>&1; then
-      log "${PATHS[$i]}: again, alone"; check_one "$i" "$TIP"
+      says "${PATHS[$i]}: again, alone" ""; again=$(( again + 1 )); check_one "$i" "$TIP"
     fi
   done
   accepted=()
@@ -589,8 +627,14 @@ for kind in statements reductions proofs; do
     VERDICT[$i]=$(jq -r '.verdict // "fault"' "$BC/v.$i.json" 2>/dev/null || echo fault)
     REASON[$i]=$(jq -r '.reason // ""' "$BC/v.$i.json" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-300)
     [[ ${VERDICT[$i]} == accepted ]] && accepted+=("$i")
-    log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${VERDICT[$i]} ${REASON[$i]}"
+    says "${PATHS[$i]} (receipt ${SEQ[$i]}): ${VERDICT[$i]} ${REASON[$i]}" ""
   done
+  # (with private verdicts, the phase's verdicts as counts, in place of a line per file: which file got which verdict,
+  # and why, the site has, from the report)
+  if (( PRIVATE )); then
+    vs=(); for i in "${todo[@]}"; do case ${VERDICT[$i]} in accepted|rejected|defer) vs+=("${VERDICT[$i]}") ;; *) vs+=(fault) ;; esac; done
+    log "$kind: $(tally "${vs[@]}")$( (( again )) && printf '; %d checked again, alone' "$again")"
+  fi
   if (( ${#accepted[@]} )); then
     tree=$(with_files "$TIP" "${accepted[@]}") &&
       TIP=$("${G[@]}" -c user.name=batch -c user.email=batch@localhost commit-tree "$tree" -p "$TIP" -m "site claim: $kind") || die "cannot build the $kind phase"
@@ -852,7 +896,8 @@ if (( has_accepted )); then
     if [[ $kind == race ]]; then races=$(( races + 1 )); (( races < 5 )) || kind=transient; else races=0; fi
     msg=$(printf '%s' "$out" | grep -E 'rejected|error|remote:|fatal' | head -2 | tr '\n' ' ' | tr -s ' ' | cut -c1-160)
     [[ -n $msg ]] || msg="exit $rc"
-    log "push $pushes refused (${#LANDED[@]} files, $kind): $msg"
+    # (git's answer can name a file, or quote it: with private verdicts it goes to the site in the files' reasons only)
+    says "push $pushes refused (${#LANDED[@]} files, $kind): $msg" "push $pushes refused (${#LANDED[@]} files, $kind)"
     case $kind in
       race) sleep $(( 1 + RANDOM % 3 )); continue ;;
       closed) stop=closed; last_refusal=$msg; log "main refuses every push for a reason no file controls: no file is blamed"; break ;;
@@ -934,6 +979,15 @@ for (( i = 0; i < N; i++ )); do   # filing order not decidable yet: in a quarter
   [[ -n ${WAIT[$i]:-} && -z ${VERDICT[$i]} ]] && { VERDICT[$i]=defer; RETRY[$i]=$(( $(date +%s) + 900 )); }
 done
 report
+# (with private verdicts, what the claim's files came to, as counts: the outcomes just reported, as results() makes them)
+if (( PRIVATE )); then
+  vs=()
+  for (( i = 0; i < N; i++ )); do
+    if [[ -n ${LANDED_AT[$i]:-} ]]; then vs+=(landed)
+    else case ${VERDICT[$i]} in defer|rejected) vs+=("${VERDICT[$i]}") ;; *) vs+=(fault) ;; esac; fi
+  done
+  log "claim $CLAIM: reported $(tally "${vs[@]}")"
+fi
 
 # --- credit ----------------------------------------------------------------------------------------------------------
 : > "$BC/credits"
