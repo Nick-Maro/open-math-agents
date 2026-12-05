@@ -101,7 +101,7 @@ export PENDING_LOG="$T/pending.log" PENDING_REPLY="$T/pending.json"
 export GH_SEARCH_LOG="$T/gh-search.log"
 export PATH="$T/bin:$PATH" GH_LOG="$T/gh.log" GH_LIST_LOG="$T/gh-list.log" OMA_SITE="http://127.0.0.1:$PORT" \
   OMA_CHECK="$T/bin/stubcheck" OMA_AGENT=claude-code OMA_MODEL=test-model OPEN_PR_FILE="$T/open-pr"
-unset OMA_BATCH OMA_BATCH_MAX OMA_BATCH_MINUTES || true
+unset OMA_BATCH OMA_BATCH_MAX OMA_BATCH_MINUTES OMA_TERMS OMA_HARNESS OMA_TELEMETRY OMA_TOKENS || true
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$PORT/api/stats" && break; sleep 0.2; done
 lease() { echo "${2:-22222222-2222-2222-2222-222222222222}" > ".oma/leases/$1"; }
 remote_branch() { git --git-dir="$T/origin.git" for-each-ref --format='%(refname:short)' 'refs/heads/oma/batch-*'; }
@@ -445,6 +445,75 @@ site_files g; : > "$MOCK_LOG"
 OUT="$(PR_NUMBER=101 tools/oma.sh send 2>&1)"
 check "without OMA_SUBMIT nothing goes to the site" '[ "$(site_calls)" = 0 ] && [[ "$OUT" == *"/pull/101"* ]]'
 rm -f "$T/submit_mode" proofs/s-*.lean
+fi
+
+# 21b. Declarations with a site submission (site_declarations): optional, kept private by the site, sent only to a site
+# that says it takes them. Without OMA_TERMS, OMA_HARNESS or OMA_TELEMETRY=1 nothing changes (the site is not even
+# asked); with one, GET /api/submit first, then the block beside the manifest, which names its SHA-256 after the consent.
+if command -v ssh-keygen > /dev/null 2>&1; then
+[ -f "$T/sshkey" ] || ssh-keygen -q -t ed25519 -N "" -C test -f "$T/sshkey"
+unset OMA_TERMS OMA_HARNESS OMA_TELEMETRY OMA_TOKENS
+d_posts() { grep -c '"method": "POST", "path": "/api/submit"' "$MOCK_LOG" || true; }
+d_gets() { grep -c '"method": "GET", "path": "/api/submit"' "$MOCK_LOG" || true; }
+d_body() { python3 -I -c 'import json, sys
+b = [json.loads(json.loads(l)["body"]) for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["method"] == "POST" and json.loads(l)["path"] == "/api/submit"]
+json.dump(b[-1] if b else {}, open(sys.argv[2], "w", encoding="utf-8"))' "$MOCK_LOG" "$T/decl-body.json"; }
+d_plain() { python3 -I -c 'import json, sys
+b = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.exit(0 if b.get("manifest") and "declarations" not in b and "\ndeclarations " not in b["manifest"] else 1)' "$T/decl-body.json"; }
+d_files() { for x in "$@"; do echo "theorem $x : True := trivial" > "proofs/d-$x.lean"; lease "d-$x"; tools/oma.sh submit "d-$x" > /dev/null 2>&1; done; }
+echo shadow > "$T/submit_mode"; rm -f "$T/submit_about"
+d_files a; : > "$MOCK_LOG"
+OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=140 tools/oma.sh send > /dev/null 2>&1; d_body
+check "declarations: none set, the site is not asked and the manifest is the same as ever" \
+  '[ "$(d_gets)" = 0 ] && [ "$(d_posts)" = 1 ] && d_plain && [ ! -e .oma/telemetry ] && [ ! -e .oma/batch/telemetry.tsv ]'
+d_files b; : > "$MOCK_LOG"
+OMA_HARNESS=codex OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=141 tools/oma.sh send > /dev/null 2>&1; d_body
+check "declarations: a site that does not say it takes them (an older one) gets the same manifest as ever" '[ "$(d_gets)" = 1 ] && [ "$(d_posts)" = 1 ] && d_plain'
+echo '{"declarations": {"enabled": false, "version": 1}, "terms": null}' > "$T/submit_about"
+d_files c; : > "$MOCK_LOG"
+OMA_HARNESS=codex OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=142 tools/oma.sh send > /dev/null 2>&1; d_body
+check "declarations: nor a site that says it does not take them now" '[ "$(d_posts)" = 1 ] && d_plain'
+# a site that takes them: terms, model, harness and (OMA_TELEMETRY=1) the file's telemetry, checked by the site's own code
+echo '{"declarations": {"enabled": true, "version": 1}, "terms": {"version": "2026-12-01", "required": false}}' > "$T/submit_about"
+echo 'theorem e : True := trivial' > proofs/d-e.lean; lease d-e
+OMA_TELEMETRY=1 tools/oma.sh check d-e > /dev/null 2>&1; OMA_TELEMETRY=1 tools/oma.sh check d-e > /dev/null 2>&1
+OMA_TELEMETRY=1 OMA_TOKENS=4321 tools/oma.sh submit d-e > /dev/null 2>&1
+E_BLOB=$(git hash-object proofs/d-e.lean)
+check "telemetry: the submit notes the seconds since the lease, the check runs (the submit's own included) and the tokens" \
+  'awk -F"\t" -v b="$E_BLOB" "\$1 == b && \$2 ~ /^[0-9]+\$/ && \$2 < 600 && \$3 == 3 && \$4 == 4321 { ok = 1 } END { exit !ok }" .oma/batch/telemetry.tsv && [ ! -e .oma/telemetry/d-e.checks ]'
+: > "$MOCK_LOG"
+OUT="$(OMA_TELEMETRY=1 OMA_HARNESS=Codex OMA_TERMS=2026-12-01 OMA_SUBMIT=shadow OMA_SSH_KEY="$T/sshkey" PR_NUMBER=143 tools/oma.sh send 2>&1)"; RC=$?; d_body
+check "declarations: sent beside the manifest, which names the block's hash right after the consent" \
+  '[ $RC -eq 0 ] && [ "$(d_posts)" = 1 ] && python3 -I -c "import hashlib, json, sys
+b = json.load(open(sys.argv[1], encoding=\"utf-8\")); m = b[\"manifest\"].split(\"\n\"); d = b[\"declarations\"]
+assert m[6].startswith(\"consent \") and m[7] == \"declarations \" + hashlib.sha256(d.encode()).hexdigest() and m[8].startswith(\"file \")
+assert d.startswith(\"lefttosolve declarations v1\nsalt \") and \"\nterms 2026-12-01\n\" in d and \"\nmodel test-model\n\" in d and \"\nharness Codex\n\" in d
+assert \"\ntelemetry proofs/d-e.lean \" in d and \" 3 4321\n\" in d and \"salt\" not in b[\"manifest\"] and \"Codex\" not in b[\"manifest\"]" "$T/decl-body.json"'
+if command -v node > /dev/null 2>&1 && [ -f "$ROOT/lib/submitcore.ts" ]; then
+  OUT="$(node --experimental-strip-types --no-warnings --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const core = await import(pathToFileURL(process.argv[1]).href);
+const b = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const m = core.parseManifest(b.manifest), d =await core.readDeclarations(m, b.declarations), sig = core.parseSshSig(b.signature);
+const t = d.telemetry[0] ?? {};
+console.log(await core.verifySshSig(sig, new TextEncoder().encode(b.manifest)), d.terms, d.model, d.harness, t.path, t.checks, t.tokens, Number.isInteger(t.seconds));
+' "$ROOT/lib/submitcore.ts" "$T/decl-body.json" 2>&1)"
+  check "declarations: the site's own code verifies the signature and reads the block" \
+    '[ "$OUT" = "true 2026-12-01 other:test-model codex-cli proofs/d-e.lean 3 4321 true" ]'
+fi
+# terms required and not accepted by the owner: the site is not sent the batch, the pull request goes out, and the
+# message names the version and where to read the terms
+echo '{"declarations": {"enabled": true, "version": 1}, "terms": {"version": "2026-12-01", "required": true}}' > "$T/submit_about"
+for accepted in "" 2025-01-01; do
+  d_files "f${accepted//-/}"; : > "$MOCK_LOG"; : > "$GH_LOG"
+  OUT="$(OMA_TERMS=$accepted OMA_HARNESS=codex OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=144 tools/oma.sh send 2>&1)"; RC=$?
+  check "terms: required and not accepted (OMA_TERMS='$accepted'): no submission to the site, the pull request instead" \
+    '[ $RC -eq 0 ] && [ "$(d_posts)" = 0 ] && [[ "$OUT" == *"version 2026-12-01"*"/terms, then sets OMA_TERMS=2026-12-01"*"sending the pull request"* ]] && [[ "$OUT" == *"/pull/144"* ]]'
+done
+rm -f "$T/submit_about" "$T/submit_mode" proofs/d-*.lean
+unset -f d_posts d_gets d_body d_plain d_files
 fi
 
 # 13. OMA_BATCH=0 sends one pull request per file, as before.
