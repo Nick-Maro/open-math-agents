@@ -88,6 +88,8 @@ jobs:
         run: bash tests/test_site_batch.sh
       - name: The site's own lane in the batch job (tools/site_lane.sh, batch-pr.yml's site-<n> jobs)
         run: bash tests/test_site_lane.sh
+      - name: Private verdicts in the site batch job's log (SITE_VERDICTS_PRIVATE, off by default)
+        run: python3 -I tests/test_site_private_static.py && bash tests/test_site_private.sh
       - name: Team board helpers (snippet rules, PLAN parsing, credit matching, suggestions)
         id: team
         run: node --experimental-strip-types --no-warnings --test tests/team.test.mjs

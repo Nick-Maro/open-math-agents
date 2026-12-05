@@ -54,6 +54,10 @@ jobs:
       # blocked receipts are the queue's oldest, so at 2 hours they came back faster than the claims could take them and
       # filled every claim (4 Dec: about a third of the queue, most claims landing 1-2 files)
       SITE_ORDER_RETRY_SECONDS: "21600"
+      # private verdicts (tools/site_batch.sh, docs/private-checking.md): the repository variable SITE_VERDICTS_PRIVATE
+      # set to 1 keeps the site's submissions out of this job's public log (counts and receipt numbers only; each file's
+      # outcome goes to the site alone). Unset: "0", off, the log as before. Pull requests and [batch] ones: unchanged.
+      SITE_VERDICTS_PRIVATE: ${{ vars.SITE_VERDICTS_PRIVATE || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:

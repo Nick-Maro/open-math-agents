@@ -374,6 +374,14 @@ batch from another author is claimed again. The rule is unchanged (that one goes
 once it has waited a week); a longer interval only stops such receipts, which are the oldest and so first in every
 claim, from filling claims every two hours while their pull requests wait in the merger's queue.
 
+## The job's public log (`SITE_VERDICTS_PRIVATE`)
+
+The batch job's log is published with every run of batch-pr.yml. By default it names each checked file with its verdict
+and the checker's reason, a refused push with git's answer, and the authors of a claim halted on reused receipt numbers.
+The repository variable `SITE_VERDICTS_PRIVATE` set to `1` makes it give counts, the claim and receipt numbers instead;
+each file's outcome still goes to the site with the report, and landings and credit do not change. What the log shows
+either way, how to turn it on, and running the job on a self-hosted runner or elsewhere: docs/private-checking.md.
+
 ## Filing order against open batches the map does not cover
 
 The open batches are listed in full (`tools/batch_lib.sh` `list_open_batches`: GitHub's search returns at most 1,000
