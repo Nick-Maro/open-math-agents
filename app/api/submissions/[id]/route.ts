@@ -22,7 +22,7 @@ async function get(req: Request, ctx: { params: Promise<{ id: string }> }) {
   // the sender can publish both.
   if (readAuthOn()) {
     const signer = await readAuthOf(req);
-    if (!signedBy(signer, String(s.handle ?? ""))) {
+    if (!signedBy(signer, String((s as { handle?: unknown }).handle ?? ""))) {
       return json({ ...coarseSubmission(id, s), detail: "owner_only", hint: `The files, verdicts and reasons are shown to the sender alone: ${HOW_TO_SIGN}; tools/oma.sh pending <id> does it.${refusalText(signer)}` });
     }
   }

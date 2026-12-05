@@ -9,7 +9,7 @@ import { verifyRead, type LeaseInfo, type ReadAuth } from "@/lib/readauth";
  * Bindings of owner-only reads (lib/readauth.ts). The switch is the Worker variable READ_AUTH: "1" on, anything else
  * off, the default. Keep it in cloudflare.config.ts (env, bindings.text): the deploy workflow replaces variables set in
  * the dashboard. Read on every call (a variable costs nothing to read), so a deploy that changes it takes effect at
- * once for the API and within a page's cache time (5 minutes) for the pages.
+ * once for the API, and for the pages as their cached copies are replaced (docs/site-submissions.md "Owner-only reads").
  */
 export function readAuthOn(): boolean {
   try { return String((env as unknown as { READ_AUTH?: unknown }).READ_AUTH ?? "").trim() === "1"; } catch { return false; }
