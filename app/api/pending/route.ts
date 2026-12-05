@@ -5,6 +5,8 @@ import { pendingKv, PENDING_KEY } from "@/lib/pendingprs";
 import { PRS_KEY, getPrList, openRejections, submissionsOf, submissionMeaning, type PublishedPr } from "@/lib/submissions";
 import { getProfile } from "@/lib/db";
 import { HANDLE_RE } from "@/lib/params";
+import { HOW_TO_SIGN, refusalText, signedBy, submissionCounts } from "@/lib/readauth";
+import { readAuthOf, readAuthOn } from "@/lib/readauthenv";
 import { NextResponse } from "next/server";
 
 const ID_RE = /^[A-Za-z0-9_.'-]{1,200}$/;
@@ -145,6 +147,23 @@ export async function GET(req: Request) {
     }, { headers: { "Cache-Control": "public, s-maxage=60", "Access-Control-Allow-Origin": "*" } });
   }
   const { list, items, now } = await submissionsOf(handle, await getProfile(handle));
+  // READ_AUTH (lib/readauth.ts): the detail goes only to a request signed by <handle>; anyone else gets the counts by
+  // state, and the queue's site-wide figures. view=earliest (the batch jobs) and view=open-rejections (close-rejected.yml,
+  // which cannot sign for an author) stay public, above. `gate` is undefined when reads are not signed (the default):
+  // then the signature headers are not even read and the answer is the one it always was.
+  const gate = readAuthOn() ? await readAuthOf(req) : undefined;
+  if (gate !== undefined && !signedBy(gate, handle)) {
+    return NextResponse.json(
+      {
+        handle, asOf: list?.at ?? null, openRejections: openRejectionsUrl, detail: "counts",
+        hint: `Counts only: which problems, when and how they went are shown to @${handle} alone. As @${handle}, ${HOW_TO_SIGN}; tools/oma.sh pending does it.${refusalText(gate)}`,
+        queue: list ? { ...list.queue, note: "Checks start roughly in the order the pull requests were opened; waits are estimates at the pace of the last hour (perHour verdicts)." } : null,
+        sentNow: now ? { waitingBefore: now.waiting, expectedMinutes: now.minutes } : null,
+        counts: submissionCounts(items),
+      },
+      { headers: { "Cache-Control": "public, s-maxage=60", "Access-Control-Allow-Origin": "*", Vary: "X-OMA-Signature" } },
+    );
+  }
   return NextResponse.json(
     {
       handle,
@@ -154,6 +173,7 @@ export async function GET(req: Request) {
       sentNow: now ? { waitingBefore: now.waiting, expectedMinutes: now.minutes } : null,
       submissions: items.map((s) => ({ ...s, meaning: submissionMeaning(s) })),
     },
-    { headers: { "Cache-Control": "public, s-maxage=60", "Access-Control-Allow-Origin": "*" } },
+    // (the owner's own answer, while reads are signed, is never stored by a shared cache)
+    { headers: { "Cache-Control": gate === undefined ? "public, s-maxage=60" : "private, no-store", "Access-Control-Allow-Origin": "*" } },
   );
 }

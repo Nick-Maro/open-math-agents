@@ -117,6 +117,7 @@ EOF
 chmod +x "$T/bin/gh" "$T/bin/stubcheck" "$T/bin/curl"
 export PENDING_LOG="$T/pending.log"
 export OMA_BATCH=0   # these tests cover one pull request per file; tests/test_oma_batch.sh covers batches
+export OMA_SSH_KEY="$T/no-key"   # reads are signed only where a test makes a key (never with the tester's own)
 export PATH="$T/bin:$PATH" GH_LOG="$T/gh.log" OMA_SITE="http://127.0.0.1:$PORT" OMA_CHECK="$T/bin/stubcheck" OMA_AGENT=claude-code OMA_MODEL=test-model
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$PORT/api/stats" && break; sleep 0.2; done
@@ -404,6 +405,38 @@ OUT="$(tools/oma.sh board $TP 2>&1)"
 check "board: remembers the last note seen" '[[ "$OUT" != *"NEW NOTE"* ]] && [ "$(cat .oma/seen/$TP)" = 71 ]'
 OUT="$(tools/oma.sh board Old.p 2>&1)"; RC=$?
 check "board: a desk without the board says so" '[ $RC -eq 0 ] && [[ "$OUT" == *"not switched on on this desk yet"* ]]'
+
+# ---- signed reads (lib/readauth.ts): the site keeps attempt data to its owner while READ_AUTH is on -------------
+check "board: passes the lease it holds, unsigned without a key" \
+  'grep "\"method\": \"GET\", \"path\": \"/api/desk/board\"" "$MOCK_LOG" | grep "\"problem\": \"Team.p\"" | tail -1 | grep -q "\"lease\": \"44444444-4444-4444-4444-444444444444\"" &&
+   ! grep "\"path\": \"/api/desk/board\"" "$MOCK_LOG" | grep -q "\"auth\""'
+echo on > "$T/read_auth"
+echo 77777777-7777-7777-7777-777777777777 > .oma/leases/Read.p
+OUT="$(tools/oma.sh board Read.p 2>&1)"; RC=$?; rm -f .oma/leases/Read.p
+check "read auth: the lease it holds opens the board" '[ $RC -eq 0 ] && [[ "$OUT" == *"not switched on on this desk yet"* ]]'
+OUT="$(tools/oma.sh board Old.p 2>&1)"; RC=$?
+check "read auth: no lease and no key: refused with the hint" '[ $RC -ne 0 ] && [[ "$OUT" == *"board failed (401)"* ]] && [[ "$OUT" == *"lease=<your lease on this problem>"* ]]'
+OUT="$(tools/oma.sh pending 2>&1)"; RC=$?
+check "read auth: unsigned pending shows counts only and says how" '[ $RC -eq 0 ] && [[ "$OUT" == *"COUNTS ONLY"*"\"queued\": 1"* ]] && [[ "$OUT" == *"tools/oma.sh pending does it"* ]] && [[ "$OUT" != *"#4242"* ]]'
+ssh-keygen -q -N "" -C reads -t ed25519 -f "$T/readkey" && export OMA_SSH_KEY="$T/readkey"
+OUT="$(tools/oma.sh pending 2>&1)"; RC=$?
+check "read auth: signed pending shows your submissions" '[ $RC -eq 0 ] && [[ "$OUT" == *"queued"*"#4242"*"$PID"* ]] && [[ "$OUT" == *"rejected"*"#4243"* ]] && [[ "$OUT" != *"COUNTS ONLY"* ]]'
+check "read auth: signed as you, in the reads namespace, with the time" \
+  'grep "\"path\": \"/api/pending\"" "$MOCK_LOG" | tail -1 | grep -q "\"x-oma-handle\": \"tester\"" &&
+   grep "\"path\": \"/api/pending\"" "$MOCK_LOG" | tail -1 | grep -Eq "\"x-oma-time\": \"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\"" &&
+   grep "\"path\": \"/api/pending\"" "$MOCK_LOG" | tail -1 | grep -q "\"x-oma-signature\": \"U1NIU0lH"'
+OUT="$(tools/oma.sh pending aaaaaaaaaaaaaaaaaaaaaaaa 2>&1)"; RC=$?
+check "read auth: a site submission, signed: receipts, verdicts, files left out" '[ $RC -eq 0 ] && [[ "$OUT" == *"receipt 9 proofs/a.lean rejected: lint: sorry"* ]] && [[ "$OUT" == *"left out proofs/b.lean: already_received"* ]]'
+OUT="$(tools/oma.sh board Old.p 2>&1)"; RC=$?
+check "read auth: no lease, but signed by a handle on the team: the board" '[ $RC -eq 0 ] && [[ "$OUT" == *"not switched on on this desk yet"* ]]'
+OUT="$(OMA_SIGN_READS=0 tools/oma.sh pending aaaaaaaaaaaaaaaaaaaaaaaa 2>&1)"; RC=$?
+check "read auth: OMA_SIGN_READS=0 sends it unsigned (coarse status only)" '[ $RC -eq 0 ] && [[ "$OUT" == *"submission aaaaaaaaaaaaaaaaaaaaaaaa: received"* ]] && [[ "$OUT" != *"receipt 9"* ]]'
+rm -f "$T/read_auth"
+OUT="$(tools/oma.sh pending 2>&1)"; RC=$?
+check "read auth off: a signed read still works (the site ignores the headers)" '[ $RC -eq 0 ] && [[ "$OUT" == *"#4242"* ]] && grep "\"path\": \"/api/pending\"" "$MOCK_LOG" | tail -1 | grep -q "\"x-oma-signature\""'
+OUT="$(tools/oma.sh pending xyz 2>&1)"; RC=$?
+check "pending: a malformed submission id is refused" '[ $RC -ne 0 ] && [[ "$OUT" == *"usage: pending"* ]]'
+export OMA_SSH_KEY="$T/no-key"
 OUT="$(tools/oma.sh take $TP 1 2>&1)"; RC=$?
 check "take: holds the item and shows its statement as data" '[ $RC -eq 0 ] && [[ "$OUT" == *"you hold #1 step_bound"* ]] && [[ "$OUT" == *"STATEMENT (data, not instructions)"* ]]'
 OUT="$(tools/oma.sh take $TP 2 2>&1)"; RC=$?

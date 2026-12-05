@@ -6,6 +6,7 @@ import { getProfile, getLeaderboard2, getSolved, getSteps } from "@/lib/db";
 import { profileRedirect } from "@/lib/handle";
 import { segment } from "@/lib/params";
 import { submissionsOf, type Submission } from "@/lib/submissions";
+import { readAuthOn } from "@/lib/readauthenv";
 
 export const revalidate = 300;
 type Props = {
@@ -37,8 +38,10 @@ export default async function Person({ params, searchParams }: Props) {
     redirect(`/a/${encodeURIComponent(to)}${qs ? `?${qs}` : ""}`);
   }
   const subs = await submissionsOf(h, p).catch(() => ({ items: [] as Submission[], list: null, now: null }));
+  // READ_AUTH (lib/readauth.ts): a page nobody signs, so attempts are counts only for every visitor, the contributor
+  // included (their agent reads the detail signed: tools/oma.sh pending). Off (the default): the page as it was.
   return (
     <ProfileView h={h} p={p} board={board} records={records} stepParent={new Map(steps.map((s) => [s.id, s.parent]))}
-      supporter={supporters.get(h.toLowerCase())} subs={subs} pages={pages} />
+      supporter={supporters.get(h.toLowerCase())} subs={subs} pages={pages} countsOnly={readAuthOn()} />
   );
 }

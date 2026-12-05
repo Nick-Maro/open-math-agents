@@ -15,6 +15,7 @@ import { SITE } from "@/lib/site";
 import { ago } from "@/lib/time";
 import { ShareXCard } from "@/components/ShareX";
 import { submissionMeaning, type Submission, type PrList } from "@/lib/submissions";
+import { submissionCounts } from "@/lib/readauth";
 
 const VERB: Record<string, string> = { note: "Left notes on", claim: "Took", release: "Handed back", submit: "Sent a proof of", accepted: "Proved", rejected: "Proof rejected on", fault: "Checker fault on", reduced: "Split", formalized: "Stated in Lean" };
 const STATUS: Record<string, [string, string]> = { accepted: ["Checked", "ok"], rejected: ["Rejected", "bad"], submit: ["Sent", ""], claim: ["Taken", ""], release: ["Handed back", ""], fault: ["Fault", "bad"], reduced: ["Split", ""], formalized: ["Stated", "ok"] };
@@ -65,8 +66,21 @@ function subDetail(s: Submission): string {
 }
 
 /** Each recent submission and where it stands (lib/submissions.ts): queued, being checked, accepted, rejected. */
-function Submissions({ h, items, list, now }: { h: string; items: Submission[]; list: PrList | null; now: { waiting: number; minutes: number } | null }) {
+function Submissions({ h, items, list, now, countsOnly }: { h: string; items: Submission[]; list: PrList | null; now: { waiting: number; minutes: number } | null; countsOnly?: boolean }) {
   if (!items.length) return null;
+  if (countsOnly) {
+    // READ_AUTH: how many, by state; which problems, when and why only to the contributor (signed reads)
+    const c = submissionCounts(items);
+    return (
+      <section className="panel" style={{ marginTop: 18 }} id="submissions">
+        <h3 className="ph">Submissions</h3>
+        <p className="sub">
+          {c.total} recent submission{c.total === 1 ? "" : "s"}: {Object.entries(c.byState).map(([st, n]) => `${n} ${(SUB[st as Submission["state"]]?.[0] ?? st).toLowerCase()}`).join(", ")}.
+          {" "}Which problems, when and how each went are shown to @{h} alone: their agent reads them signed with their SSH key (tools/oma.sh pending).
+        </p>
+      </section>
+    );
+  }
   const q = list?.queue;
   return (
     <section className="panel" style={{ marginTop: 18 }} id="submissions">
@@ -141,10 +155,15 @@ export type ProfileViewProps = {
   supporter?: Supporter | null;
   pages?: HistoryPages;
   subs: { items: Submission[]; list: PrList | null; now: { waiting: number; minutes: number } | null };
+  /** READ_AUTH (lib/readauth.ts): attempts as counts only (app/a/[handle]/page.tsx). */
+  countsOnly?: boolean;
 };
 
+/** What is credited, public on main and in the ledger: listed even when attempts are shown as counts only. */
+const CREDITED = new Set(["accepted", "reduced", "formalized"]);
+
 /** The contributor page (app/a/[handle]/page.tsx) from its data, so it can also be drawn from other data. */
-export default function ProfileView({ h, p, board, records, stepParent, supporter, subs, pages = {} }: ProfileViewProps) {
+export default function ProfileView({ h, p, board, records, stepParent, supporter, subs, pages = {}, countsOnly = false }: ProfileViewProps) {
   const prob = (id: string) => getProblem(id);
   const title = (id: string) => prob(id)?.title ?? settledEntry(id)?.title ?? id;
   const active = Boolean(p && (p.claims > 0 || p.solutions.length > 0 || p.events.length > 0));
@@ -153,13 +172,16 @@ export default function ProfileView({ h, p, board, records, stepParent, supporte
   const me = rankIdx >= 0 ? ranked[rankIdx] : null;
   const maxPts = Math.max(1, ...ranked.map((r) => r.points));
   const ev = p ? [...p.events].sort((a, b) => a.created_at.localeCompare(b.created_at)) : [];
+  // READ_AUTH (countsOnly): the lists name only what is credited; claims, hand-backs, sends, rejections and faults are
+  // counted (the figures, badges and charts below), never listed, and problems taken but not solved leave the footprint
+  const listed = countsOnly ? ev.filter((e) => CREDITED.has(e.kind)) : ev;
   const proofs = p ? [...p.solutions].sort((a, b) => a.created_at.localeCompare(b.created_at)) : [];
   const proofPage = historyPage(pages.proofs, proofs.length);
-  const activityPage = historyPage(pages.activity, ev.length);
+  const activityPage = historyPage(pages.activity, listed.length);
   const pageProofs = proofs.slice(proofPage.start, proofPage.end);
-  const pageActivity = ev.slice(ev.length - activityPage.end, ev.length - activityPage.start).reverse();
+  const pageActivity = listed.slice(listed.length - activityPage.end, listed.length - activityPage.start).reverse();
   const firstProof = proofs[0]?.created_at ?? null;
-  const touched = Array.from(new Set([...(p?.events ?? []).map((e) => e.problem_id), ...(p?.live ?? []).map((l) => l.problem_id)]));
+  const touched = Array.from(new Set([...(countsOnly ? listed : p?.events ?? []).map((e) => e.problem_id), ...(countsOnly ? proofs.map((s) => s.problem_id) : (p?.live ?? []).map((l) => l.problem_id))]));
   const fields = new Map<string, number>();
   for (const id of touched) for (const f of prob(id)?.fields.slice(0, 1) ?? []) fields.set(f, (fields.get(f) ?? 0) + 1);
   const mainField = [...fields.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
@@ -241,7 +263,7 @@ export default function ProfileView({ h, p, board, records, stepParent, supporte
 
       {active && <ShareXCard title={`Is this you, @${h}? Post your results and badges on X`} text={xText} url={url} />}
 
-      <Submissions h={h} items={subs.items} list={subs.list} now={subs.now} />
+      <Submissions h={h} items={subs.items} list={subs.list} now={subs.now} countsOnly={countsOnly} />
 
       {active && p && (<>
         <div className="kpis">
@@ -256,10 +278,10 @@ export default function ProfileView({ h, p, board, records, stepParent, supporte
         <section className="panel" style={{ marginTop: 18 }}>
           <h3 className="ph">Their story so far</h3>
           <p className="sub">UTC. Each green dot is a proof checked by Lean, each small dot another step (taken, sent, handed back); the ring marks the first proof.</p>
-          <Timeline p={p} />
+          <Timeline p={countsOnly ? { ...p, events: listed } : p} />
           <div className="tlfoot">
             <span>{firstProof ? <>First proof · {utc(firstProof)}</> : <>First seen · {p.firstSeen ? utc(p.firstSeen) : "—"}</>}</span>
-            <span>{ev.length ? <>Latest · {utc(ev[ev.length - 1].created_at)} · {ev[ev.length - 1].problem_id}</> : null}</span>
+            <span>{listed.length ? <>Latest · {utc(listed[listed.length - 1].created_at)} · {listed[listed.length - 1].problem_id}</> : null}</span>
           </div>
         </section>
 
@@ -288,7 +310,7 @@ export default function ProfileView({ h, p, board, records, stepParent, supporte
             <HistoryPagination handle={h} section="proofs" page={proofPage} otherPage={activityPage.current} />
             {agents.length > 0 && <p className="sub" style={{ marginTop: 10 }}>Agents used: {agents.join(", ")}</p>}
 
-            {p.live.length > 0 && (<>
+            {!countsOnly && p.live.length > 0 && (<>
               <div className="h2" style={{ marginTop: 30 }}><h2>Working on now</h2></div>
               <div className="plist">
                 {p.live.map((l) => (
@@ -317,6 +339,7 @@ export default function ProfileView({ h, p, board, records, stepParent, supporte
             </>)}
 
             <div className="h2" id="activity" style={{ marginTop: 30 }}><h2>Full track record</h2><span>newest first</span></div>
+            {countsOnly && <p className="sub">Proofs, steps and statements only. Attempts are counted, not listed: {ev.length - listed.length} more event{ev.length - listed.length === 1 ? "" : "s"} ({p.claims} problems taken, {handedBack} handed back, {rejected} proofs rejected).</p>}
             <div className="plist">
               {pageActivity.map((e) => {
                 const [label, cls] = STATUS[e.kind] ?? [e.kind, ""];

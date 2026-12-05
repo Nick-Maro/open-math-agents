@@ -21,8 +21,24 @@ lemma step_bound (n : ℕ) : n + 0 = n := by simp
 lemma base_case : BADLEMMA := by simp
 """
 
+def read_auth():   # a file "read_auth" next to the log holding "on": the site keeps attempt data to its owner (READ_AUTH)
+    ctl = os.path.join(os.path.dirname(LOG), "read_auth")
+    return os.path.exists(ctl) and open(ctl).read().strip() == "on"
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def read_signer(self, u):
+        """The handle that signed this read (lib/readauth.ts), checked with ssh-keygen (the signature, not GitHub), or None."""
+        import subprocess, tempfile
+        h, t, s = (self.headers.get(k) for k in ("X-OMA-Handle", "X-OMA-Time", "X-OMA-Signature"))
+        if not (h and t and s): return None
+        enc = lambda x: urllib.parse.quote(x, safe="-_.!~*'()")
+        pairs = sorted(enc(k) + "=" + enc(v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+        msg = "lefttosolve read v1\nmethod %s\ntarget %s\nhandle %s\ntime %s\n" % (self.command, u.path + ("?" + "&".join(pairs) if pairs else ""), h, t)
+        with tempfile.TemporaryDirectory() as d:
+            open(d + "/sig", "w", newline="").write("-----BEGIN SSH SIGNATURE-----\n" + "\n".join(s[i:i + 70] for i in range(0, len(s), 70)) + "\n-----END SSH SIGNATURE-----\n")
+            r = subprocess.run(["ssh-keygen", "-Y", "check-novalidate", "-n", "lefttosolve-read", "-s", d + "/sig"], input=msg.encode(), capture_output=True)
+        return h if r.returncode == 0 else None
     def send(self, code, body, ctype="application/json"):
         b = (json.dumps(body) if not isinstance(body, str) else body).encode()
         self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
@@ -30,7 +46,8 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path); q = dict(urllib.parse.parse_qsl(u.query))
         n = int(self.headers.get("Content-Length") or 0) if self.command == "POST" else 0
         body = self.rfile.read(n).decode("utf-8", "replace") if n else ""
-        open(LOG, "a").write(json.dumps({"method": self.command, "path": u.path, "q": q, "body": body}) + "\n")
+        auth = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-oma-")}
+        open(LOG, "a").write(json.dumps({"method": self.command, "path": u.path, "q": q, "body": body, **({"auth": auth} if auth else {})}) + "\n")
         if u.path == "/api/desk/next":
             pid = q.get("problem") or PID
             if q.get("kind") == "formalize":
@@ -76,6 +93,11 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "role": "checker", "roleTask": "Test the statement.",
                                    "team": [{"handle": "mate", "role": "lead"}],
                                    "notes": [n for n in notes if n["id"] > since], "last_note": 41})
+        if u.path == "/api/desk/board" and self.command == "GET" and read_auth():
+            # the lease the desk handed out for the problem, or a signer on its team
+            leases = {TEAM: "44444444-4444-4444-4444-444444444444", PID: "22222222-2222-2222-2222-222222222222", "Read.p": "77777777-7777-7777-7777-777777777777"}
+            if not (q.get("lease") and q.get("lease") == leases.get(q.get("problem"))) and self.read_signer(u) not in ("mate", "tester"):
+                return self.send(401, {"problem": q.get("problem"), "error": "read_auth_required", "hint": "pass lease=<your lease on this problem>, or sign the request"})
         if u.path == "/api/desk/board" and self.command == "GET":
             if q.get("problem") == TEAM:
                 notes = [{"id": 71, "handle": "mate", "at": "2026-11-27T09:00:00Z", "note": "TAKING: base_case"}]
@@ -147,6 +169,20 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "mode": mode, "submission": "a" * 24,
                 "receipts": [{"seq": i + 1, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
                 "rejected": [{"path": paths[0], "reason": "identical_to_an_earlier_receipt", "receipt": 7}]})
+        if u.path == "/api/pending" and self.command == "GET":   # (view=earliest is answered by the tests' curl stub)
+            if read_auth() and self.read_signer(u) != q.get("handle"):
+                return self.send(200, {"handle": q.get("handle"), "detail": "counts", "counts": {"total": 2, "byState": {"queued": 1, "rejected": 1}},
+                                       "hint": "Counts only: shown to @%s alone; tools/oma.sh pending does it." % q.get("handle")})
+            return self.send(200, {"handle": q.get("handle"), "asOf": "2026-12-05T10:00:00Z", "submissions": [
+                {"state": "queued", "id": PID, "pr": 4242, "at": "2026-12-05T09:00:00Z", "meaning": "Queued: waiting for a GitHub runner to check it"},
+                {"state": "rejected", "id": "Other.p", "pr": 4243, "at": "2026-12-05T08:00:00Z", "reason": "does not compile", "meaning": "Rejected: push a fixed file"}]})
+        if u.path.startswith("/api/submissions/") and self.command == "GET":
+            sid = u.path.rsplit("/", 1)[1]
+            if read_auth() and self.read_signer(u) != "tester":
+                return self.send(200, {"id": sid, "exists": True, "status": "received", "detail": "owner_only", "hint": "shown to the sender alone"})
+            return self.send(200, {"id": sid, "handle": "tester", "state": "live", "files": 2, "accepted": 1,
+                                   "receipts": [{"seq": 9, "path": "proofs/a.lean", "state": "rejected", "reason": "lint: sorry"}],
+                                   "rejected": [{"path": "proofs/b.lean", "reason": "already_received"}]})
         if u.path == "/api/stats":
             return self.send(200, {"liveAgents": 3, "solved": []})
         return self.send(404, {"error": "mock: unknown path"})
