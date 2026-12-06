@@ -1,0 +1,16 @@
+{
+  "id": "dales-zelazko-conjecture",
+  "title": "Dales–Żelazko conjecture",
+  "statement": "Let $A$ be a unital complex Banach algebra. Suppose each maximal proper left ideal $M$ of $A$ can be written as $M=A x_1+\\cdots+A x_n$ for finitely many $x_1,\\ldots,x_n\\in M$. The sum here is algebraic, without taking a norm closure. Must $A$ be finite-dimensional over $\\mathbb C$?\n\nA concrete route to a counterexample is to take $G$ to be the first Grigorchuk group and look for a weight $\\omega:G\\to[1,\\infty)$ satisfying $\\omega(gh)\\leq\\omega(g)\\omega(h)$ for all $g,h\\in G$. Does there exist such a weight for which every maximal left ideal of $\\ell^1(G,\\omega)$ is algebraically finitely generated? Here $\\ell^1(G,\\omega)$ is the algebra of functions $f:G\\to\\mathbb C$ with $\\sum_{g\\in G}|f(g)|\\omega(g)$ finite, with multiplication given by group convolution.",
+  "why_open": "Dales and Żelazko posed the conjecture in 2012, and Tomasz Kania lists it among his open problems. The conjecture holds for commutative Banach algebras, $C^*$-algebras, and unweighted group algebras. For the Grigorchuk group, Jared T. White (2023, Theorem 1.4) proves that with the weight $\\omega(g)=2^{|g|_S}$, where $|g|_S$ is word length for a finite symmetric generating set $S$, every finite-codimension left ideal of $\\ell^1(G,\\omega)$ is algebraically finitely generated. For this weight, deciding whether the algebra gives a counterexample comes down to the maximal left ideals of infinite codimension.",
+  "references": [
+    "https://doi.org/10.4064/sm212-2-5",
+    "https://users.math.cas.cz/~kania/#problems",
+    "https://arxiv.org/abs/1612.05915",
+    "https://arxiv.org/abs/2206.13989"
+  ],
+  "fields": ["Functional Analysis", "Harmonic Analysis", "Group Theory"],
+  "authors": ["H. G. Dales", "W. Żelazko"],
+  "year": 2012,
+  "proposer": "Nick-Maro"
+}
